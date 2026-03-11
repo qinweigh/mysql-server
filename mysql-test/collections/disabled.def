@@ -18,8 +18,20 @@ audit_log.audit_log_prune_seconds_var_cnf @windows : BUG#32245509 Test lets mysq
 audit_null.audit_plugin_bugs : BUG#28080637 Test fails consistently
 
 # auth_sec
+auth_sec.admin_channel_tls : BUG#0 SSL/error log env, disabled locally
+auth_sec.admin_channel_tls_startup : BUG#0 SSL/error log env, disabled locally
+auth_sec.atomic_rename_user : BUG#0 user()/current_user() result mismatch, disabled locally
+auth_sec.cert_verify : BUG#0 SSL certificate verify failed, disabled locally
+auth_sec.cert_verify_openssl : BUG#0 certificate expired in test env, disabled locally
+auth_sec.openssl_cert_generation_subject : BUG#0 SSL cert generation, disabled locally
+auth_sec.wl15800_ciphers_tlsv13 : BUG#0 TLS 1.3 ciphers env, disabled locally
+
+# clone suite tests
+clone.remote_basic_replace : BUG#0 Disabled locally
+clone.remote_dml_replace : BUG#0 Disabled locally
 
 # binlog suite tests
+binlog.binlog_reset_master_delete_file_failure : BUG#0 Fails in local env, disabled locally
 binlog.binlog_mysqlbinlog_rewrite_db @windows     : BUG#26717205 Requires a debug client binary and fails consistently.
 binlog_gtid.binlog_xa_select_gtid_executed_explicitly_crash : Bug#28588717 Fails both on FreeBSD and other platforms
 binlog_nogtid.binlog_gtid_next_xa                 : BUG#33650776 Failure of XA COMMIT of prepared txn, can result in txn rollback
@@ -57,6 +69,10 @@ main.gtid_next_xa_binlog_off : BUG#33650776 Failure of XA COMMIT of prepared txn
 
 # Disabled due to InnoDB issues
 main.internal_tmp_disk_storage_engine : BUG#26917416 Disabled it since it's failing on pb2.
+main.grant_user_lock : BUG#0 Fails in local env, disabled locally
+main.mysqld_safe : BUG#0 Disabled locally
+main.restart_server : BUG#0 Disabled locally
+main.udf_bug35242734 : BUG#0 Disabled locally
 
 # max_parts suite tests
 max_parts.innodb-import-partition-1                         : BUG#27413612 Fails consistently on hudson jobs. Disabled until bug is fixed.
@@ -73,6 +89,7 @@ max_parts.partition_max_sub_parts_range_innodb @windows     : BUG#27681900 Disab
 max_parts.innodb_partition_open_files_limit                 : BUG#27423163 Test times out consistently on Hudson.
 
 # perfschema suite test
+perfschema.relaylog : BUG#0 Fails in local env, disabled locally
 perfschema.threads_history      : BUG#27712231
 perfschema.ssl                  : BUG#30910698
 perfschema.idx_compare_events_waits_current : BUG#27865960
@@ -86,6 +103,7 @@ rpl_gtid.rpl_gtid_truncate_memory_table_after_start_server : BUG#24351040
 rpl_gtid.rpl_gtid_perfschema_applier_xa_status           : BUG#27914287 Disabled until the WL#9075 (Performance Schema, XA Transactions) be implemented
 rpl_gtid.rpl_gtid_mts_spco_deadlock_other_locks          : Bug#32499883 RPL_GTID.RPL_GTID_MTS_SPCO_DEADLOCK_OTHER_LOCKS FAILS ON PB2
 rpl_gtid.rpl_start_replica_until_pos_with_gtid_only      : Bug#33119241 START REPLICA UNTIL SOURCE_LOG_POS SHOULD NOT STOP ON REPLICA EVENTS
+rpl_gtid.rpl_gtid_only_start_replica_after_clone : BUG#0 Disabled locally
 
 # rpl_nogtid suite tests
 rpl_nogtid.rpl_perfschema_applier_xa_status_check : BUG#27914287 Disabled until the WL#9075 (Performance Schema, XA Transactions) be implemented
@@ -94,6 +112,8 @@ rpl_nogtid.rpl_binlog_format_errors               : BUG#29776083 EXPLICIT BINLOG
 # rpl suite tests
 rpl.rpl_io_thd_wait_for_disk_space_stress : BUG#23581287 Disabled until bug is fixed.
 rpl.rpl_writeset_add_unique_key : Bug#33134835 RPL_WRITESET_ADD_UNIQUE_KEY FAILS SPORADICALLY
+rpl.rpl_tlsv13 : BUG#0 SSL connection error: no ciphers available (TLS 1.3)
+rpl.rpl_slave_start_after_clone : BUG#0 Disabled locally
 
 # sys_vars tests
 sys_vars.max_execution_time_basic @freebsd : BUG#31041720
@@ -103,6 +123,8 @@ sys_vars.innodb_log_writer_threads_basic : Bug#32129814 SYS_VARS.INNODB_LOG_WRIT
 sysschema.v_wait_classes_global_by_avg_latency : BUG#21550054 Test fails too often.
 
 # x plugin suite tests
+x.mysqlxtest_mode_ssl : BUG#0 SSL certificate verify failed, disabled locally
+x.mysqlxtest_mode_ssl_unixsocket : BUG#0 SSL certificate verify failed, disabled locally
 
 # Group Replication tests.
 

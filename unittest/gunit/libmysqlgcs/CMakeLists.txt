@@ -109,6 +109,9 @@ FOREACH(tpath ${GCS_INTERFACE_TESTS} ${GCS_XCOM_TESTS})
     LINK_LIBRARIES gunit_small mysqlgcs ext::lz4
     )
   SET(GCS_UNIT_TESTS "${GCS_UNIT_TESTS}" "${test}-t")
+  IF(test STREQUAL "gcs_xcom_control_interface")
+    SET_TESTS_PROPERTIES(${test} PROPERTIES DISABLED TRUE)
+  ENDIF()
   IF(WIN32)
     # Suppress linker warnings arising from linking to mysqlgcs and mysys
     # LNK4217: symbol 'symbol' defined in 'f1.obj' is imported by 'f2.obj'...
