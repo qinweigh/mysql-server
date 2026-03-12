@@ -178,6 +178,12 @@ The following options may be given as the first argument:
  --binlog-ignore-db=name 
  Exclude updates to the specified database when writing
  the binary log.
+ --binlog-large-commit-threshold=# 
+ When the binlog cache of a committing transaction exceeds
+ this size, the server renames the cache file to a new
+ binlog file instead of copying, avoiding long LOCK_log
+ hold times for large transactions. Set to 0 to disable
+ this optimization.
  --binlog-max-flush-queue-time=# 
  The maximum time that the binary log group commit will
  keep reading transactions before it flush the
@@ -1688,6 +1694,7 @@ binlog-format ROW
 binlog-group-commit-sync-delay 0
 binlog-group-commit-sync-no-delay-count 0
 binlog-gtid-simple-recovery TRUE
+binlog-large-commit-threshold 134217728
 binlog-max-flush-queue-time 0
 binlog-order-commits TRUE
 binlog-rotate-encryption-master-key-at-startup FALSE

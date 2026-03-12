@@ -1,0 +1,17 @@
+SELECT @@global.binlog_large_commit_threshold;
+@@global.binlog_large_commit_threshold
+1048576
+CREATE TABLE t1 (id INT AUTO_INCREMENT PRIMARY KEY, data LONGBLOB) ENGINE=InnoDB;
+INSERT INTO t1 (data) VALUES (REPEAT('a', 1024));
+# Verifying transaction committed successfully
+SELECT COUNT(*) AS row_count FROM t1;
+row_count
+21
+INSERT INTO t1 (data) VALUES (REPEAT('z', 512));
+SELECT COUNT(*) AS row_count FROM t1;
+row_count
+22
+FLUSH LOGS;
+# All rows verified successfully
+DROP TABLE t1;
+# Test completed successfully

@@ -1,0 +1,1 @@
+--binlog-large-commit-threshold=1048576 --binlog-checksum=NONE --max-binlog-size=4194304

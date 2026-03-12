@@ -138,9 +138,56 @@ class IO_CACHE_binlog_cache_storage : public Truncatable_ostream {
   bool flush() override { return false; }
   bool sync() override { return false; }
 
+  /** @name Methods for binlog large commit (rename) optimization */
+  ///@{
+
+  /**
+    Returns the number of bytes reserved at the beginning of the cache file.
+    Zero means no reservation (either the cache has no file yet, or this
+    cache does not participate in the rename optimization).
+  */
+  uint32_t file_reserved_bytes() const { return m_file_reserved_bytes; }
+
+  /**
+    Sync the cache data to disk. Must be called before rename.
+  */
+  bool sync_to_disk();
+
+  /**
+    Get the actual data length in the file (excluding reserved header).
+  */
+  my_off_t file_data_length() const;
+
+  /**
+    Detach the underlying temp file from this cache. After calling this,
+    the cache no longer owns the file (the file has been renamed to binlog).
+  */
+  void detach_temp_file();
+
+  /**
+    Get the IO_CACHE directly. Used for commit-by-rename operations.
+  */
+  IO_CACHE *get_io_cache() { return &m_io_cache; }
+  ///@}
+
  private:
   IO_CACHE m_io_cache;
   my_off_t m_max_cache_size = 0;
+  /**
+    Number of bytes reserved at the beginning of the cache temporary file
+    for writing binlog header events during commit-by-rename.
+    Zero when no reservation has been made.
+  */
+  uint32_t m_file_reserved_bytes = 0;
+
+  /**
+    Create the cache file in #binlog_cache_files directory and reserve
+    space at the beginning of it for the binlog header events.
+    Called on first disk flush when the data exceeds the in-memory buffer.
+    @retval false  Success
+    @retval true   Error
+  */
+  bool init_file_with_reserve();
   /**
     Enable IO Cache temporary file encryption.
 
@@ -232,6 +279,15 @@ class Binlog_cache_storage : public Basic_ostream {
      Returns true if binlog cache is empty.
   */
   bool is_empty() const { return length() == 0; }
+
+  /** @name Methods for binlog large commit (rename) optimization */
+  ///@{
+  uint32_t file_reserved_bytes() const { return m_file.file_reserved_bytes(); }
+  bool sync_to_disk() { return m_file.sync_to_disk(); }
+  my_off_t file_data_length() const { return m_file.file_data_length(); }
+  void detach_temp_file() { m_file.detach_temp_file(); }
+  IO_CACHE *get_io_cache() { return m_file.get_io_cache(); }
+  ///@}
 
  private:
   Truncatable_ostream *m_pipeline_head = nullptr;

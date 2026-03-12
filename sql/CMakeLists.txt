@@ -995,6 +995,7 @@ SET(BINLOG_SOURCE
   binlog/decompressing_event_object_istream.cc
   binlog.cc
   binlog_istream.cc
+  binlog_large_commit.cc
   binlog_ostream.cc
   binlog_reader.cc
   changestreams/misc/replicated_columns_view.cc

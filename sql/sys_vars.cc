@@ -93,7 +93,8 @@
 #include "mysql_version.h"
 #include "sql/auth/auth_acls.h"
 #include "sql/auth/auth_common.h"  // validate_user_plugins
-#include "sql/binlog.h"            // mysql_bin_log
+#include "sql/binlog.h"                // mysql_bin_log
+#include "sql/binlog_large_commit.h"   // opt_binlog_large_commit_threshold
 #include "sql/changestreams/apply/replication_thread_status.h"
 #include "sql/clone_handler.h"
 #include "sql/conn_handler/connection_handler_impl.h"  // Per_thread_connection_handler
@@ -1171,6 +1172,16 @@ static bool fix_binlog_stmt_cache_size(sys_var *, THD *thd, enum_var_type) {
   check_binlog_stmt_cache_size(thd);
   return false;
 }
+
+static Sys_var_ulonglong Sys_binlog_large_commit_threshold(
+    "binlog_large_commit_threshold",
+    "When the binlog cache of a committing transaction exceeds this size, "
+    "the server renames the cache file to a new binlog file instead of "
+    "copying, avoiding long LOCK_log hold times for large transactions. "
+    "Set to 0 to disable this optimization.",
+    GLOBAL_VAR(opt_binlog_large_commit_threshold), CMD_LINE(REQUIRED_ARG),
+    VALID_RANGE(0, ULLONG_MAX), DEFAULT(128 * 1024 * 1024), BLOCK_SIZE(1),
+    NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(nullptr), ON_UPDATE(nullptr));
 
 static Sys_var_ulong Sys_binlog_cache_size(
     "binlog_cache_size",

@@ -30,6 +30,7 @@
 #include "mysql/components/services/log_builtins.h"
 #include "mysql/psi/mysql_file.h"
 #include "mysqld_error.h"
+#include "sql/binlog_large_commit.h"
 #include "sql/mysqld.h"
 #include "sql/rpl_log_encryption.h"
 #include "sql/sql_class.h"
@@ -56,7 +57,20 @@ bool IO_CACHE_binlog_cache_storage::open(const char *dir, const char *prefix,
   return false;
 }
 
-void IO_CACHE_binlog_cache_storage::close() { close_cached_file(&m_io_cache); }
+void IO_CACHE_binlog_cache_storage::close() {
+  /*
+    If the cache uses a named file in #binlog_cache_files (non-unlinked),
+    delete it before closing.
+  */
+  if (m_file_reserved_bytes > 0 && m_io_cache.file != -1) {
+    const char *fname = my_filename(m_io_cache.file);
+    if (fname != nullptr && fname[0] != '\0') {
+      my_delete(fname, MYF(0));
+    }
+  }
+  m_file_reserved_bytes = 0;
+  close_cached_file(&m_io_cache);
+}
 
 bool IO_CACHE_binlog_cache_storage::write(const unsigned char *buffer,
                                           my_off_t length) {
@@ -87,6 +101,22 @@ bool IO_CACHE_binlog_cache_storage::write(const unsigned char *buffer,
     }
   }
 
+  /*
+    When data is about to overflow the in-memory buffer to disk for the first
+    time, and this cache uses the #binlog_cache_files directory, create a named
+    file with reserved space for the binlog header (to support commit-by-rename).
+  */
+  if (unlikely(m_io_cache.write_pos + length > m_io_cache.write_end &&
+               m_io_cache.pos_in_file == 0 && m_file_reserved_bytes == 0)) {
+    if (m_io_cache.dir != nullptr &&
+        std::string_view(m_io_cache.dir) ==
+            std::string_view(binlog_cache_dir) &&
+        opt_binlog_large_commit_threshold > 0 &&
+        !rpl_encryption.is_enabled()) {
+      if (init_file_with_reserve()) return true;
+    }
+  }
+
   return my_b_safe_write(&m_io_cache, buffer, length);
 }
 
@@ -97,8 +127,9 @@ bool IO_CACHE_binlog_cache_storage::truncate(my_off_t offset) {
      clear_cache to true if all data in cache will be truncated.
      It avoids flush data to the internal temporary file.
   */
-  if (reinit_io_cache(&m_io_cache, WRITE_CACHE, offset, false,
-                      offset < m_io_cache.pos_in_file /*clear_cache*/))
+  my_off_t real_offset = offset + m_file_reserved_bytes;
+  if (reinit_io_cache(&m_io_cache, WRITE_CACHE, real_offset, false,
+                      real_offset < m_io_cache.pos_in_file /*clear_cache*/))
     return true;
   m_io_cache.end_of_file = m_max_cache_size;
 
@@ -106,6 +137,7 @@ bool IO_CACHE_binlog_cache_storage::truncate(my_off_t offset) {
 }
 
 bool IO_CACHE_binlog_cache_storage::reset() {
+  m_file_reserved_bytes = 0;
   if (truncate(0)) return true;
 
   /* Truncate the temporary file if there is one. */
@@ -166,7 +198,8 @@ bool IO_CACHE_binlog_cache_storage::begin(unsigned char **buffer,
            m_io_cache.m_decryptor == nullptr);
   };);
 
-  if (reinit_io_cache(&m_io_cache, READ_CACHE, 0, false, false)) {
+  if (reinit_io_cache(&m_io_cache, READ_CACHE, m_file_reserved_bytes, false,
+                       false)) {
     DBUG_EXECUTE_IF("simulate_tmpdir_partition_full",
                     { DBUG_SET("-d,simulate_file_write_error"); });
 
@@ -194,8 +227,9 @@ bool IO_CACHE_binlog_cache_storage::next(unsigned char **buffer,
 }
 
 my_off_t IO_CACHE_binlog_cache_storage::length() const {
-  if (m_io_cache.type == WRITE_CACHE) return my_b_tell(&m_io_cache);
-  return m_io_cache.end_of_file;
+  if (m_io_cache.type == WRITE_CACHE)
+    return my_b_tell(&m_io_cache) - m_file_reserved_bytes;
+  return m_io_cache.end_of_file - m_file_reserved_bytes;
 }
 
 bool IO_CACHE_binlog_cache_storage::enable_encryption() {
@@ -253,8 +287,16 @@ bool IO_CACHE_binlog_cache_storage::setup_ciphers_password() {
 bool Binlog_cache_storage::open(my_off_t cache_size, my_off_t max_cache_size) {
   const char *LOG_PREFIX = "ML";
 
-  if (m_file.open(mysql_tmpdir, LOG_PREFIX, cache_size, max_cache_size))
-    return true;
+  /*
+    When binlog_large_commit_threshold is enabled and binlog_cache_dir is
+    initialized, use it as the temp file directory. This allows the temp file
+    to be renamed to a binlog file (they are on the same filesystem).
+  */
+  const char *dir = mysql_tmpdir;
+  if (opt_binlog_large_commit_threshold > 0 && binlog_cache_dir[0] != '\0')
+    dir = binlog_cache_dir;
+
+  if (m_file.open(dir, LOG_PREFIX, cache_size, max_cache_size)) return true;
   m_pipeline_head = &m_file;
   return false;
 }
@@ -410,4 +452,60 @@ bool Binlog_encryption_ostream::sync() { return m_down_ostream->sync(); }
 
 int Binlog_encryption_ostream::get_header_size() {
   return m_header->get_header_size();
+}
+
+/* =====================================================
+   IO_CACHE_binlog_cache_storage: large commit support
+   ===================================================== */
+
+bool IO_CACHE_binlog_cache_storage::init_file_with_reserve() {
+  if (m_io_cache.file != -1) return false;
+
+  uint32_t reserve = get_binlog_cache_reserve_bytes();
+  if (reserve == 0) return false;
+
+  /*
+    Build a unique file name using the ML_ prefix and the object address.
+    This guarantees uniqueness per session.
+  */
+  char name[FN_REFLEN];
+  snprintf(name, FN_REFLEN, "%s/ML_%llu", m_io_cache.dir,
+           (ulonglong)(uintptr_t)this);
+
+  File fd = mysql_file_open(0, name, O_CREAT | O_RDWR | O_TRUNC,
+                            MYF(MY_WME));
+  if (fd < 0) return true;
+
+  m_io_cache.file = fd;
+  m_file_reserved_bytes = reserve;
+
+  /* Seek past the reserved region so normal writes start after it. */
+  m_io_cache.pos_in_file = m_file_reserved_bytes;
+  m_io_cache.seek_not_done = 1;
+
+  return false;
+}
+
+bool IO_CACHE_binlog_cache_storage::sync_to_disk() {
+  if (m_io_cache.file == -1) return true;
+  if (my_b_flush_io_cache(&m_io_cache, 1)) return true;
+  if (mysql_file_sync(m_io_cache.file, MYF(0))) return true;
+  return false;
+}
+
+my_off_t IO_CACHE_binlog_cache_storage::file_data_length() const {
+  return my_b_tell(&m_io_cache);
+}
+
+void IO_CACHE_binlog_cache_storage::detach_temp_file() {
+  if (m_io_cache.file != -1) {
+    mysql_file_close(m_io_cache.file, MYF(0));
+    m_io_cache.file = -1;
+  }
+  m_file_reserved_bytes = 0;
+  /*
+    Reset the IO_CACHE to a clean WRITE state. truncate(0) will handle
+    reinit_io_cache properly.
+  */
+  (void)truncate(0);
 }

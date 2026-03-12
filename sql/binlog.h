@@ -686,6 +686,22 @@ class MYSQL_BIN_LOG : public TC_LOG {
                    be skipped and @c false otherwise (the normal case).
   */
   int ordered_commit(THD *thd, bool all, bool skip_commit = false);
+
+  /**
+    Commit a large transaction by renaming its cache temp file to become
+    the next binlog file. Avoids O(N) copy under LOCK_log.
+    Only used when binlog_large_commit_threshold > 0 and checksums are OFF.
+
+    @param thd          Current thread
+    @param all          true for real commit, false for statement commit
+    @param skip_commit  If true, skip ha_commit_low
+
+    @retval 0    Success
+    @retval -1   Not applicable, caller should fall through to ordered_commit
+    @retval >0   Error
+  */
+  int commit_by_rename(THD *thd, bool all, bool skip_commit);
+
   void handle_binlog_flush_or_sync_error(THD *thd, bool need_lock_log,
                                          const char *message);
   bool do_write_cache(Binlog_cache_storage *cache,
