@@ -79,7 +79,6 @@ HashJoinIterator::HashJoinIterator(
       m_build_input_tables(build_input_tables, store_rowids,
                            tables_to_get_rowid_for,
                            /*tables_to_store_contents_of_null_rows_for=*/0),
-      m_tables_to_get_rowid_for(tables_to_get_rowid_for),
       m_row_buffer(m_build_input_tables, join_conditions, max_memory_available),
       m_join_conditions(PSI_NOT_INSTRUMENTED, join_conditions.data(),
                         join_conditions.data() + join_conditions.size()),
@@ -176,8 +175,7 @@ bool HashJoinIterator::Init() {
   }
 
   // Prepare to read the build input into the hash map.
-  PrepareForRequestRowId(m_build_input_tables.tables(),
-                         m_tables_to_get_rowid_for);
+  m_build_input_tables.PrepareForRequestRowId();
   if (m_build_input->Init()) {
     assert(thd()->is_error() ||
            thd()->killed);  // my_error should have been called.
@@ -228,8 +226,7 @@ bool HashJoinIterator::Init() {
   m_probe_chunk_current_row = 0;
   m_current_chunk = -1;
 
-  PrepareForRequestRowId(m_probe_input_tables.tables(),
-                         m_tables_to_get_rowid_for);
+  m_probe_input_tables.PrepareForRequestRowId();
 
   // Build the hash table
   if (BuildHashTable()) {
@@ -331,7 +328,7 @@ static bool WriteRowsToChunks(
     const Prealloced_array<HashJoinCondition, 4> &join_conditions,
     const uint32 xxhash_seed, Mem_root_array<ChunkPair> *chunks,
     bool write_to_build_chunk, bool write_rows_with_null_in_join_key,
-    table_map tables_to_get_rowid_for, String *join_key_buffer) {
+    String *join_key_buffer) {
   for (;;) {  // Termination condition within loop.
     int res = iterator->Read();
     if (res == 1) {
@@ -346,7 +343,7 @@ static bool WriteRowsToChunks(
 
     assert(res == 0);
 
-    RequestRowId(tables.tables(), tables_to_get_rowid_for);
+    tables.RequestRowId();
     if (WriteRowToChunk(thd, chunks, write_to_build_chunk, tables,
                         join_conditions, xxhash_seed, /*row_has_match=*/false,
                         write_rows_with_null_in_join_key, join_key_buffer)) {
@@ -478,7 +475,7 @@ bool HashJoinIterator::BuildHashTable() {
       return false;
     }
     assert(res == 0);
-    RequestRowId(m_build_input_tables.tables(), m_tables_to_get_rowid_for);
+    m_build_input_tables.RequestRowId();
 
     const hash_join_buffer::StoreRowResult store_row_result =
         m_row_buffer.StoreRow(thd(), reject_duplicate_keys);
@@ -531,7 +528,6 @@ bool HashJoinIterator::BuildHashTable() {
                               &m_chunk_files_on_disk,
                               true /* write_to_build_chunks */,
                               false /* write_rows_with_null_in_join_key */,
-                              m_tables_to_get_rowid_for,
                               &m_temporary_row_and_join_key_buffer)) {
           assert(thd()->is_error() ||
                  thd()->killed);  // my_error should have been called.
@@ -681,7 +677,7 @@ bool HashJoinIterator::ReadRowFromProbeIterator() {
   }
 
   if (result == 0) {
-    RequestRowId(m_probe_input_tables.tables(), m_tables_to_get_rowid_for);
+    m_probe_input_tables.RequestRowId();
 
     // A row from the probe iterator is ready.
     LookupProbeRowInHashTable();

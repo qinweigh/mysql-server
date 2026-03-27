@@ -73,6 +73,7 @@ TableCollection::TableCollection(
       m_tables_bitmap |= ref->map();
     }
   }
+  m_tables_to_get_rowid_for &= m_tables_bitmap;
 }
 
 void TableCollection::AddTable(TABLE *tab, bool store_contents_of_null_rows) {
@@ -278,22 +279,20 @@ const uchar *LoadIntoTableBuffers(const TableCollection &tables,
   return ptr;
 }
 
-// Request the row ID for all tables where it should be kept.
-void RequestRowId(const Prealloced_array<Table, 4> &tables,
-                  table_map tables_to_get_rowid_for) {
-  for (const Table &it : tables) {
+void TableCollection::RequestRowIdInner() const {
+  assert(m_tables_to_get_rowid_for != 0);
+  for (const Table &it : m_tables) {
     const TABLE *table = it.table;
-    if ((tables_to_get_rowid_for & table->pos_in_table_list->map()) &&
+    if ((m_tables_to_get_rowid_for & table->pos_in_table_list->map()) &&
         can_call_position(table)) {
       table->file->position(table->record[0]);
     }
   }
 }
 
-void PrepareForRequestRowId(const Prealloced_array<Table, 4> &tables,
-                            table_map tables_to_get_rowid_for) {
-  for (const Table &it : tables) {
-    if (tables_to_get_rowid_for & it.table->pos_in_table_list->map()) {
+void TableCollection::PrepareForRequestRowId() const {
+  for (const Table &it : m_tables) {
+    if (m_tables_to_get_rowid_for & it.table->pos_in_table_list->map()) {
       it.table->prepare_for_position();
     }
   }
