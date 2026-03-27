@@ -2232,6 +2232,7 @@ class Query_block : public Query_term {
   bool decorrelate_derived_scalar_subquery_post(
       THD *thd, Table_ref *derived, Lifted_fields_map *lifted_where_fields,
       bool added_card_check);
+  bool replace_first_item_with_min_max(THD *thd, int item_no, bool use_min);
   void replace_referenced_item(Item *const old_item, Item *const new_item);
   void remap_tables(THD *thd);
   bool resolve_subquery(THD *thd);
@@ -2395,6 +2396,13 @@ class Query_block : public Query_term {
 
   bool m_agg_func_used{false};
   bool m_json_agg_func_used{false};
+
+  /**
+    True if query block has LIMIT 1 (literal, no offset).
+    Set during prepare, used for correlated scalar subquery transformation.
+    WL#16124
+  */
+  bool m_limit_1{false};
 
   /**
     True if query block does not generate any rows before aggregation,

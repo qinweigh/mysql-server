@@ -377,6 +377,11 @@ bool Query_block::prepare(THD *thd, mem_root_deque<Item *> *insert_field_list) {
   // Resolve OFFSET and LIMIT clauses
   if (resolve_limits(thd)) return true;
 
+  if (has_limit()) {
+    m_limit_1 = (offset_limit == nullptr && select_limit->const_item() &&
+                 select_limit->val_int() == 1);
+  }
+
   /*
     Query block is completely resolved, except for windows (see below) which
     handles its own, so restore set function allowance.
@@ -4139,13 +4144,18 @@ bool Query_block::remove_redundant_subquery_clauses(
     REMOVE_NONE = 0,
     REMOVE_ORDER = 1 << 0,
     REMOVE_DISTINCT = 1 << 1,
-    REMOVE_GROUP = 1 << 2
+    REMOVE_GROUP = 1 << 2,
+    REMOVE_LIMIT = 1 << 3
   };
   uint possible_changes;
 
   if (subq_predicate->substype() == Item_subselect::SINGLEROW_SUBS) {
-    if (has_limit()) return false;
-    possible_changes = REMOVE_ORDER;
+    if (has_limit()) {
+      if (!(m_limit_1 && is_implicitly_grouped())) return false;
+      possible_changes = REMOVE_LIMIT | REMOVE_ORDER;
+    } else {
+      possible_changes = REMOVE_ORDER;
+    }
   } else {
     assert(subq_predicate->substype() == Item_subselect::EXISTS_SUBS ||
            subq_predicate->substype() == Item_subselect::IN_SUBS ||
@@ -4161,7 +4171,13 @@ bool Query_block::remove_redundant_subquery_clauses(
     if (empty_order_list(this)) return true;
   }
 
-  if ((possible_changes & REMOVE_DISTINCT) && is_distinct()) {
+  if ((possible_changes & static_cast<uint>(REMOVE_LIMIT)) != 0U) {
+    changelog |= REMOVE_LIMIT;
+    select_limit = nullptr;
+  }
+
+  if (((possible_changes & static_cast<uint>(REMOVE_DISTINCT)) != 0U) &&
+      is_distinct()) {
     changelog |= REMOVE_DISTINCT;
     remove_base_options(SELECT_DISTINCT);
   }
@@ -4194,10 +4210,14 @@ bool Query_block::remove_redundant_subquery_clauses(
     if (unlikely(trace->is_started())) {
       Opt_trace_object trace_wrapper(trace);
       Opt_trace_array trace_changes(trace, "transformations_to_subquery");
-      if (changelog & REMOVE_ORDER) trace_changes.add_alnum("removed_ordering");
-      if (changelog & REMOVE_DISTINCT)
+      if ((changelog & static_cast<uint>(REMOVE_ORDER)) != 0U)
+        trace_changes.add_alnum("removed_ordering");
+      if ((changelog & static_cast<uint>(REMOVE_DISTINCT)) != 0U)
         trace_changes.add_alnum("removed_distinct");
-      if (changelog & REMOVE_GROUP) trace_changes.add_alnum("removed_grouping");
+      if ((changelog & static_cast<uint>(REMOVE_GROUP)) != 0U)
+        trace_changes.add_alnum("removed_grouping");
+      if ((changelog & static_cast<uint>(REMOVE_LIMIT)) != 0U)
+        trace_changes.add_alnum("removed_limit");
     }
   }
   return false;
@@ -6925,6 +6945,38 @@ struct Lifted_fields_map {
                                derived table's fields.
   @param[out] added_card_check set to true if we are adding a cardinality check
 */
+bool Query_block::replace_first_item_with_min_max(THD *thd, int item_no,
+                                                  bool use_min) {
+  Item *expr = fields[item_no];
+  Item *min_max{nullptr};
+  if (use_min) {
+    min_max = new (thd->mem_root) Item_sum_min(expr);
+  } else {
+    min_max = new (thd->mem_root) Item_sum_max(expr);
+  }
+  if (min_max == nullptr) return true;
+  int tmp = item_no;
+  baptize_item(thd, min_max, &tmp);
+
+  Query_block *save_query_block = thd->lex->current_query_block();
+  assert(save_query_block == outer_query_block());
+  thd->lex->set_current_query_block(this);
+  const auto save_allow_sum_func = thd->lex->allow_sum_func;
+  thd->lex->allow_sum_func |= (nesting_map)1 << nest_level;
+
+  if (min_max->fix_fields(thd, &min_max)) return true;
+
+  thd->lex->set_current_query_block(save_query_block);
+  thd->lex->allow_sum_func = save_allow_sum_func;
+
+  fields[item_no] = min_max;
+  base_ref_items[0] = min_max;
+  min_max->increment_ref_count();
+  m_agg_func_used = true;
+
+  return false;
+}
+
 bool Query_block::decorrelate_derived_scalar_subquery_pre(
     THD *thd, Table_ref *derived, Item *lifted_where,
     Lifted_fields_map *lifted_fields, bool *added_card_check) {
@@ -6942,6 +6994,18 @@ bool Query_block::decorrelate_derived_scalar_subquery_pre(
   Item_field *selected_field = nullptr;
   if (fields[first_non_hidden]->type() == Item::FIELD_ITEM) {
     selected_field = down_cast<Item_field *>(fields[first_non_hidden]);
+  }
+
+  const bool applicable_limit_1 = m_limit_1 && !is_explicitly_grouped();
+  if (applicable_limit_1) {
+    if (replace_first_item_with_min_max(
+            thd, CountHiddenFields(fields),
+            order_list.elements == 0 ||
+                order_list.first->direction != ORDER_DESC))
+      return true;
+
+    empty_order_list(this);
+    selected_field = nullptr;
   }
 
   // Collect referenced fields, a mixture of inner fields and the correlated
@@ -7049,7 +7113,8 @@ bool Query_block::decorrelate_derived_scalar_subquery_pre(
   // Wrap the field in the select list in Item_func_any_value if it was not
   // added to group by above.
   if (!selected_field_in_group_by &&
-      !fields[first_non_hidden]->has_aggregation()) {
+      !fields[first_non_hidden]->has_aggregation() &&
+      !applicable_limit_1) {
     Item *const old_field = fields[first_non_hidden];
     Item *func_any = new (thd->mem_root) Item_func_any_value(old_field);
     if (func_any == nullptr) return true;
@@ -7058,7 +7123,9 @@ bool Query_block::decorrelate_derived_scalar_subquery_pre(
     replace_referenced_item(old_field, func_any);
   }
 
-  if (!m_agg_func_used) {
+  if (applicable_limit_1) {
+    // LIMIT 1 case: already handled by replace_first_item_with_min_max
+  } else if (!m_agg_func_used) {
     // Add COUNT(*) to SELECT list
     Item_int *number_0 = new (thd->mem_root) Item_int(int32{0}, 1);
     if (number_0 == nullptr) return true;
@@ -7437,11 +7504,28 @@ bool Query_block::supported_correlated_scalar_subquery(THD *thd,
     if (tr->is_derived() && tr->derived_query_expression()->uncacheable)
       return false;
 
-  // Disallow LIMIT, OFFSET
-  if (has_limit()) return false;
+  // Mostly disallow LIMIT and always OFFSET
+  if (has_limit() && (!m_limit_1 || is_explicitly_grouped())) return false;
 
   // Disallow window functions: transform not valid in their presence.
   if (has_windows()) return false;
+
+  // Disallow ROLLUP
+  if (olap == ROLLUP_TYPE) return false;
+
+  if (m_limit_1) {
+    if (is_implicitly_grouped()) {
+      assert(select_limit == nullptr);
+      m_limit_1 = false;
+    } else if (!is_explicitly_grouped()) {
+      const size_t first_visible_index = CountHiddenFields(fields);
+      if (order_list.elements >= 1 &&
+          !order_list.first->item_initial->eq(fields[first_visible_index],
+                                                     false))
+        return false;
+      select_limit = nullptr;
+    }
+  }
 
   const size_t first_selected = CountHiddenFields(fields);
   if (is_implicitly_grouped()) {
