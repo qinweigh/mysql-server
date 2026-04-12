@@ -59,6 +59,7 @@
 #include "sql/merge_sort.h"  // merge_sort
 #include "sql/nested_join.h"
 #include "sql/opt_costmodel.h"
+#include "sql/opt_icp_cost.h"
 #include "sql/opt_hints.h"  // hint_table_state
 #include "sql/opt_trace.h"  // Opt_trace_object
 #include "sql/opt_trace_context.h"
@@ -682,6 +683,42 @@ Key_use *Optimize_table_order::find_best_ref(
       cur_read_cost = prev_record_reads(join, idx, table_deps) *
                       table->cost_model()->page_read_cost(1.0);
       cur_fanout = 1.0;
+    }
+
+    /*
+      ICP cost estimation: adjust ref access cost if ICP-pushable
+      conditions exist for this index.
+    */
+    if (thd->optimizer_switch_flag(OPTIMIZER_SWITCH_ICP_COST_ESTIMATION) &&
+        (table->file->index_flags(key, 0, true) &
+         HA_DO_INDEX_COND_PUSHDOWN) &&
+        !(table->file->primary_key_is_clustered() &&
+          key == table->s->primary_key) &&
+        !table->covering_keys.is_set(key) &&
+        join->where_cond != nullptr) {
+      double icp_filter = estimate_icp_condition(
+          join->where_cond, table, key, cur_used_keyparts);
+
+      if (icp_filter < 1.0) {
+        double base_read_cost = cur_read_cost;
+        double base_fanout = cur_fanout;
+
+        // Scale read cost proportionally to filter rate.
+        cur_read_cost = cur_read_cost * icp_filter;
+        cur_fanout = base_fanout * icp_filter;
+        // Minimum 1 row to avoid zero-row cost estimates.
+        if (cur_fanout < 1.0) cur_fanout = 1.0;
+
+        if (trace->is_started()) {
+          Opt_trace_object trace_icp(trace, "icp_cost_estimation");
+          trace_icp.add_utf8("index", keyinfo->name);
+          trace_icp.add("icp_filter_rate", icp_filter);
+          trace_icp.add("read_cost_before_icp", base_read_cost);
+          trace_icp.add("read_cost_after_icp", cur_read_cost);
+          trace_icp.add("rows_before_icp", base_fanout);
+          trace_icp.add("rows_after_icp", cur_fanout);
+        }
+      }
     }
 
     start_key->bound_keyparts = found_part;

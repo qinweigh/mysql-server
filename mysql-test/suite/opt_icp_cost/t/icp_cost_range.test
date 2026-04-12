@@ -1,0 +1,72 @@
+--echo #
+--echo # Test: ICP cost estimation for range scans
+--echo #
+
+CREATE TABLE t1 (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  a INT NOT NULL,
+  b INT NOT NULL,
+  c VARCHAR(100),
+  KEY idx_a_b (a, b)
+) ENGINE=InnoDB;
+
+--echo # Insert 10000 rows with controlled distribution
+--disable_query_log
+INSERT INTO t1 (a, b, c)
+SELECT
+  (seq % 100) + 1,
+  (seq % 1000) + 1,
+  REPEAT('x', 50)
+FROM (
+  SELECT @rownum := @rownum + 1 AS seq
+  FROM information_schema.columns a,
+       information_schema.columns b,
+       (SELECT @rownum := 0) r
+  LIMIT 10000
+) derived;
+--enable_query_log
+
+ANALYZE TABLE t1;
+
+--echo # --- Switch OFF: baseline ---
+SET optimizer_switch = 'icp_cost_estimation=off';
+SET optimizer_trace = 'enabled=on';
+
+--disable_result_log
+EXPLAIN SELECT * FROM t1 WHERE a > 50 AND b < 10;
+--enable_result_log
+
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_off
+FROM information_schema.optimizer_trace;
+
+SET optimizer_trace = 'enabled=off';
+
+--echo # --- Switch ON: ICP-adjusted cost ---
+SET optimizer_switch = 'icp_cost_estimation=on';
+SET optimizer_trace = 'enabled=on';
+
+--disable_result_log
+EXPLAIN SELECT * FROM t1 WHERE a > 50 AND b < 10;
+--enable_result_log
+
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_on
+FROM information_schema.optimizer_trace;
+
+SET optimizer_trace = 'enabled=off';
+
+--echo # --- Test: covering index should NOT trigger ICP cost ---
+SET optimizer_switch = 'icp_cost_estimation=on';
+SET optimizer_trace = 'enabled=on';
+
+--disable_result_log
+EXPLAIN SELECT a, b FROM t1 WHERE a > 50 AND b < 10;
+--enable_result_log
+
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_covering
+FROM information_schema.optimizer_trace;
+
+SET optimizer_trace = 'enabled=off';
+
+--echo # Cleanup
+SET optimizer_switch = 'icp_cost_estimation=off';
+DROP TABLE t1;

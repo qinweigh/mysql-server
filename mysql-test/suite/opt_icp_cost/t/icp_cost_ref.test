@@ -1,0 +1,73 @@
+--echo #
+--echo # Test: ICP cost estimation for ref access in JOINs
+--echo #
+
+CREATE TABLE t1 (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  val INT NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE t2 (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  t1_id INT NOT NULL,
+  a INT NOT NULL,
+  b INT NOT NULL,
+  c VARCHAR(100),
+  KEY idx_t1id_a (t1_id, a)
+) ENGINE=InnoDB;
+
+--echo # Insert controlled data
+--disable_query_log
+INSERT INTO t1 (val) SELECT seq FROM (
+  SELECT @r1 := @r1 + 1 AS seq
+  FROM information_schema.columns a,
+       (SELECT @r1 := 0) r
+  LIMIT 100
+) d;
+
+INSERT INTO t2 (t1_id, a, b, c)
+SELECT
+  (seq % 100) + 1,
+  (seq % 50) + 1,
+  (seq % 500) + 1,
+  REPEAT('y', 50)
+FROM (
+  SELECT @r2 := @r2 + 1 AS seq
+  FROM information_schema.columns a,
+       information_schema.columns b,
+       (SELECT @r2 := 0) r
+  LIMIT 10000
+) d;
+--enable_query_log
+
+ANALYZE TABLE t1, t2;
+
+--echo # --- Switch OFF: no icp_cost_estimation in trace ---
+SET optimizer_switch = 'icp_cost_estimation=off';
+SET optimizer_trace = 'enabled=on';
+
+--disable_result_log
+EXPLAIN SELECT t1.val, t2.b FROM t1 JOIN t2 ON t2.t1_id = t1.id WHERE t2.a > 25;
+--enable_result_log
+
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_off
+FROM information_schema.optimizer_trace;
+
+SET optimizer_trace = 'enabled=off';
+
+--echo # --- Switch ON: should have icp_cost_estimation in trace ---
+SET optimizer_switch = 'icp_cost_estimation=on';
+SET optimizer_trace = 'enabled=on';
+
+--disable_result_log
+EXPLAIN SELECT t1.val, t2.b FROM t1 JOIN t2 ON t2.t1_id = t1.id WHERE t2.a > 25;
+--enable_result_log
+
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_on
+FROM information_schema.optimizer_trace;
+
+SET optimizer_trace = 'enabled=off';
+
+--echo # Cleanup
+SET optimizer_switch = 'icp_cost_estimation=off';
+DROP TABLE t1, t2;

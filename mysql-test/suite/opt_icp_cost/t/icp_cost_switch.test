@@ -1,0 +1,24 @@
+--echo #
+--echo # Test: optimizer_switch icp_cost_estimation basic functionality
+--echo #
+
+--echo # Verify switch exists and defaults to off
+SELECT @@optimizer_switch LIKE '%icp_cost_estimation=off%' AS switch_default_off;
+
+--echo # Turn on
+SET optimizer_switch = 'icp_cost_estimation=on';
+SELECT @@optimizer_switch LIKE '%icp_cost_estimation=on%' AS switch_on;
+
+--echo # Turn off
+SET optimizer_switch = 'icp_cost_estimation=off';
+SELECT @@optimizer_switch LIKE '%icp_cost_estimation=off%' AS switch_off;
+
+--echo # Session isolation
+SET optimizer_switch = 'icp_cost_estimation=on';
+
+--connect (con1, localhost, root,,)
+SELECT @@optimizer_switch LIKE '%icp_cost_estimation=off%' AS other_session_off;
+--disconnect con1
+--connection default
+
+SET optimizer_switch = 'icp_cost_estimation=off';

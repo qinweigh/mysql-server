@@ -37,6 +37,7 @@
 #include "sql/key.h"
 #include "sql/mem_root_array.h"
 #include "sql/opt_hints.h"
+#include "sql/opt_icp_cost.h"
 #include "sql/opt_trace.h"
 #include "sql/opt_trace_context.h"
 #include "sql/range_optimizer/geometry_index_range_scan.h"
@@ -638,6 +639,46 @@ ha_rows check_quick_select(THD *thd, RANGE_OPT_PARAM *param, uint idx,
           min(param->table->quick_condition_rows, rows);
     }
     param->table->possible_quick_keys.set_bit(keynr);
+
+    /*
+      ICP cost estimation: if enabled, adjust cost and rows to account
+      for ICP filtering benefit. This reduces the estimated row lookup
+      cost proportionally to the ICP filter rate.
+    */
+    if (thd->optimizer_switch_flag(OPTIMIZER_SWITCH_ICP_COST_ESTIMATION) &&
+        (file->index_flags(keynr, 0, true) & HA_DO_INDEX_COND_PUSHDOWN) &&
+        !(pk_is_clustered && keynr == param->table->s->primary_key) &&
+        !(*mrr_flags & HA_MRR_INDEX_ONLY)) {
+      const Item *where_cond = param->query_block->where_cond();
+      double icp_filter = estimate_icp_condition(
+          where_cond, param->table, keynr, seq.max_key_part + 1);
+
+      if (icp_filter < 1.0) {
+        double base_cost_total = cost->total_cost();
+        double base_rows = static_cast<double>(rows);
+
+        // Scale all cost components (io, cpu, import) proportionally.
+        // Preserves the cost breakdown set by multi_range_read_info_const().
+        cost->multiply(icp_filter);
+
+        double adjusted_rows = base_rows * icp_filter;
+        rows = static_cast<ha_rows>(adjusted_rows);
+        if (rows == 0 && adjusted_rows > 0.0) rows = 1;
+
+        param->table->quick_rows[keynr] = rows;
+
+        Opt_trace_context *trace = &thd->opt_trace;
+        if (trace->is_started()) {
+          Opt_trace_object trace_icp(trace, "icp_cost_estimation");
+          trace_icp.add_utf8("index", param->table->key_info[keynr].name);
+          trace_icp.add("icp_filter_rate", icp_filter);
+          trace_icp.add("cost_before_icp", base_cost_total);
+          trace_icp.add("cost_after_icp", cost->total_cost());
+          trace_icp.add("rows_before_icp", base_rows);
+          trace_icp.add("rows_after_icp", adjusted_rows);
+        }
+      }
+    }
   }
   /*
     Check whether ROR scan could be used. It cannot be used if

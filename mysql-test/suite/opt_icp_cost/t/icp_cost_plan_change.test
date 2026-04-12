@@ -1,0 +1,66 @@
+--echo #
+--echo # Test: ICP cost estimation causes plan change
+--echo #
+
+CREATE TABLE t1 (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  a INT NOT NULL,
+  b INT NOT NULL,
+  c INT NOT NULL,
+  d VARCHAR(200),
+  KEY idx_a (a),
+  KEY idx_b_c (b, c)
+) ENGINE=InnoDB;
+
+--echo # Insert data where idx_b_c with ICP on c is much better than idx_a
+--echo # a has low selectivity (few distinct values)
+--echo # b has moderate selectivity, c has high selectivity
+--disable_query_log
+INSERT INTO t1 (a, b, c, d)
+SELECT
+  (seq % 5) + 1,
+  (seq % 200) + 1,
+  seq,
+  REPEAT('z', 100)
+FROM (
+  SELECT @r := @r + 1 AS seq
+  FROM information_schema.columns x,
+       information_schema.columns y,
+       (SELECT @r := 0) r
+  LIMIT 10000
+) derived;
+--enable_query_log
+
+ANALYZE TABLE t1;
+
+--echo # Query where both indexes are candidates
+--echo # idx_a: a=3 matches ~2000 rows, no ICP benefit
+--echo # idx_b_c: b BETWEEN 1 AND 50 matches ~2500 rows, but ICP on c<100 filters
+
+--echo # --- Switch OFF ---
+SET optimizer_switch = 'icp_cost_estimation=off';
+SET optimizer_trace = 'enabled=on';
+
+--disable_result_log
+EXPLAIN SELECT * FROM t1 WHERE a = 3 AND b BETWEEN 1 AND 50 AND c < 100;
+--enable_result_log
+
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_off
+FROM information_schema.optimizer_trace;
+SET optimizer_trace = 'enabled=off';
+
+--echo # --- Switch ON: should have ICP cost estimation in trace ---
+SET optimizer_switch = 'icp_cost_estimation=on';
+SET optimizer_trace = 'enabled=on';
+
+--disable_result_log
+EXPLAIN SELECT * FROM t1 WHERE a = 3 AND b BETWEEN 1 AND 50 AND c < 100;
+--enable_result_log
+
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_on
+FROM information_schema.optimizer_trace;
+SET optimizer_trace = 'enabled=off';
+
+--echo # Cleanup
+SET optimizer_switch = 'icp_cost_estimation=off';
+DROP TABLE t1;

@@ -1,0 +1,58 @@
+#
+# Test: ICP cost estimation regression protection
+#
+# --- Empty table ---
+CREATE TABLE t_empty (
+id INT PRIMARY KEY,
+a INT,
+b INT,
+KEY idx_a_b (a, b)
+) ENGINE=InnoDB;
+ANALYZE TABLE t_empty;
+Table	Op	Msg_type	Msg_text
+test.t_empty	analyze	status	OK
+SET optimizer_switch = 'icp_cost_estimation=on';
+EXPLAIN SELECT * FROM t_empty WHERE a > 5 AND b < 3;
+# Empty table should not crash
+# --- Single row table ---
+CREATE TABLE t_single (
+id INT PRIMARY KEY,
+a INT,
+b INT,
+KEY idx_a_b (a, b)
+) ENGINE=InnoDB;
+INSERT INTO t_single VALUES (1, 10, 20);
+ANALYZE TABLE t_single;
+Table	Op	Msg_type	Msg_text
+test.t_single	analyze	status	OK
+EXPLAIN SELECT * FROM t_single WHERE a > 5 AND b < 30;
+# Single row table should not crash
+# --- Clustered index excluded ---
+CREATE TABLE t_clust (
+id INT PRIMARY KEY,
+a INT,
+KEY idx_a (a)
+) ENGINE=InnoDB;
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+ANALYZE TABLE t_clust;
+Table	Op	Msg_type	Msg_text
+test.t_clust	analyze	status	OK
+SET optimizer_trace = 'enabled=on';
+EXPLAIN SELECT * FROM t_clust WHERE id > 500;
+# Clustered PK scan — no icp_cost_estimation in trace
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_for_pk
+FROM information_schema.optimizer_trace;
+has_icp_for_pk
+0
+SET optimizer_trace = 'enabled=off';
+# --- NULL where_cond ---
+EXPLAIN SELECT * FROM t_clust;
+# No WHERE clause should not crash
+# --- Switch OFF: behavior unchanged ---
+SET optimizer_switch = 'icp_cost_estimation=off';
+EXPLAIN SELECT * FROM t_clust WHERE a > 50;
+# Cleanup
+SET optimizer_switch = 'icp_cost_estimation=off';
+DROP TABLE t_empty, t_single, t_clust;

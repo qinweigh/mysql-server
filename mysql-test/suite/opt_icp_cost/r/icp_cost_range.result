@@ -1,0 +1,47 @@
+#
+# Test: ICP cost estimation for range scans
+#
+CREATE TABLE t1 (
+id INT PRIMARY KEY AUTO_INCREMENT,
+a INT NOT NULL,
+b INT NOT NULL,
+c VARCHAR(100),
+KEY idx_a_b (a, b)
+) ENGINE=InnoDB;
+# Insert 10000 rows with controlled distribution
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+# --- Switch OFF: baseline ---
+SET optimizer_switch = 'icp_cost_estimation=off';
+SET optimizer_trace = 'enabled=on';
+EXPLAIN SELECT * FROM t1 WHERE a > 50 AND b < 10;
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_off
+FROM information_schema.optimizer_trace;
+has_icp_cost_off
+0
+SET optimizer_trace = 'enabled=off';
+# --- Switch ON: ICP-adjusted cost ---
+SET optimizer_switch = 'icp_cost_estimation=on';
+SET optimizer_trace = 'enabled=on';
+EXPLAIN SELECT * FROM t1 WHERE a > 50 AND b < 10;
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_on
+FROM information_schema.optimizer_trace;
+has_icp_cost_on
+1
+SET optimizer_trace = 'enabled=off';
+# --- Test: covering index should NOT trigger ICP cost ---
+SET optimizer_switch = 'icp_cost_estimation=on';
+SET optimizer_trace = 'enabled=on';
+EXPLAIN SELECT a, b FROM t1 WHERE a > 50 AND b < 10;
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_covering
+FROM information_schema.optimizer_trace;
+has_icp_cost_covering
+0
+SET optimizer_trace = 'enabled=off';
+# Cleanup
+SET optimizer_switch = 'icp_cost_estimation=off';
+DROP TABLE t1;

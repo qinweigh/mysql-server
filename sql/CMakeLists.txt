@@ -451,6 +451,7 @@ SET(SQL_SHARED_SOURCES
   opt_costconstantcache.cc
   opt_costconstants.cc
   opt_costmodel.cc
+  opt_icp_cost.cc
   opt_explain.cc
   opt_explain_format.cc
   opt_explain_traditional.cc

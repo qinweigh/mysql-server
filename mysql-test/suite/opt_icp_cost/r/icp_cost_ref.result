@@ -1,0 +1,47 @@
+#
+# Test: ICP cost estimation for ref access in JOINs
+#
+CREATE TABLE t1 (
+id INT PRIMARY KEY AUTO_INCREMENT,
+val INT NOT NULL
+) ENGINE=InnoDB;
+CREATE TABLE t2 (
+id INT PRIMARY KEY AUTO_INCREMENT,
+t1_id INT NOT NULL,
+a INT NOT NULL,
+b INT NOT NULL,
+c VARCHAR(100),
+KEY idx_t1id_a (t1_id, a)
+) ENGINE=InnoDB;
+# Insert controlled data
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+ANALYZE TABLE t1, t2;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+test.t2	analyze	status	OK
+# --- Switch OFF: no icp_cost_estimation in trace ---
+SET optimizer_switch = 'icp_cost_estimation=off';
+SET optimizer_trace = 'enabled=on';
+EXPLAIN SELECT t1.val, t2.b FROM t1 JOIN t2 ON t2.t1_id = t1.id WHERE t2.a > 25;
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_off
+FROM information_schema.optimizer_trace;
+has_icp_cost_off
+0
+SET optimizer_trace = 'enabled=off';
+# --- Switch ON: should have icp_cost_estimation in trace ---
+SET optimizer_switch = 'icp_cost_estimation=on';
+SET optimizer_trace = 'enabled=on';
+EXPLAIN SELECT t1.val, t2.b FROM t1 JOIN t2 ON t2.t1_id = t1.id WHERE t2.a > 25;
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_cost_on
+FROM information_schema.optimizer_trace;
+has_icp_cost_on
+1
+SET optimizer_trace = 'enabled=off';
+# Cleanup
+SET optimizer_switch = 'icp_cost_estimation=off';
+DROP TABLE t1, t2;

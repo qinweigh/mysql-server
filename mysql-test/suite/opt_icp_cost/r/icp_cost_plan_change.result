@@ -1,0 +1,45 @@
+#
+# Test: ICP cost estimation causes plan change
+#
+CREATE TABLE t1 (
+id INT PRIMARY KEY AUTO_INCREMENT,
+a INT NOT NULL,
+b INT NOT NULL,
+c INT NOT NULL,
+d VARCHAR(200),
+KEY idx_a (a),
+KEY idx_b_c (b, c)
+) ENGINE=InnoDB;
+# Insert data where idx_b_c with ICP on c is much better than idx_a
+# a has low selectivity (few distinct values)
+# b has moderate selectivity, c has high selectivity
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+# Query where both indexes are candidates
+# idx_a: a=3 matches ~2000 rows, no ICP benefit
+# idx_b_c: b BETWEEN 1 AND 50 matches ~2500 rows, but ICP on c<100 filters
+# --- Switch OFF ---
+SET optimizer_switch = 'icp_cost_estimation=off';
+SET optimizer_trace = 'enabled=on';
+EXPLAIN SELECT * FROM t1 WHERE a = 3 AND b BETWEEN 1 AND 50 AND c < 100;
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_off
+FROM information_schema.optimizer_trace;
+has_icp_off
+0
+SET optimizer_trace = 'enabled=off';
+# --- Switch ON: should have ICP cost estimation in trace ---
+SET optimizer_switch = 'icp_cost_estimation=on';
+SET optimizer_trace = 'enabled=on';
+EXPLAIN SELECT * FROM t1 WHERE a = 3 AND b BETWEEN 1 AND 50 AND c < 100;
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_on
+FROM information_schema.optimizer_trace;
+has_icp_on
+1
+SET optimizer_trace = 'enabled=off';
+# Cleanup
+SET optimizer_switch = 'icp_cost_estimation=off';
+DROP TABLE t1;

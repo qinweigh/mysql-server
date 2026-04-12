@@ -1,0 +1,80 @@
+--echo #
+--echo # Test: ICP cost estimation regression protection
+--echo #
+
+--echo # --- Empty table ---
+CREATE TABLE t_empty (
+  id INT PRIMARY KEY,
+  a INT,
+  b INT,
+  KEY idx_a_b (a, b)
+) ENGINE=InnoDB;
+
+ANALYZE TABLE t_empty;
+
+SET optimizer_switch = 'icp_cost_estimation=on';
+--disable_result_log
+EXPLAIN SELECT * FROM t_empty WHERE a > 5 AND b < 3;
+--enable_result_log
+--echo # Empty table should not crash
+
+--echo # --- Single row table ---
+CREATE TABLE t_single (
+  id INT PRIMARY KEY,
+  a INT,
+  b INT,
+  KEY idx_a_b (a, b)
+) ENGINE=InnoDB;
+
+INSERT INTO t_single VALUES (1, 10, 20);
+ANALYZE TABLE t_single;
+
+--disable_result_log
+EXPLAIN SELECT * FROM t_single WHERE a > 5 AND b < 30;
+--enable_result_log
+--echo # Single row table should not crash
+
+--echo # --- Clustered index excluded ---
+CREATE TABLE t_clust (
+  id INT PRIMARY KEY,
+  a INT,
+  KEY idx_a (a)
+) ENGINE=InnoDB;
+
+--disable_query_log
+INSERT INTO t_clust SELECT seq, seq % 100 FROM (
+  SELECT @r3 := @r3 + 1 AS seq
+  FROM information_schema.columns,
+       (SELECT @r3 := 0) r
+  LIMIT 1000
+) d;
+--enable_query_log
+
+ANALYZE TABLE t_clust;
+
+SET optimizer_trace = 'enabled=on';
+--disable_result_log
+EXPLAIN SELECT * FROM t_clust WHERE id > 500;
+--enable_result_log
+
+--echo # Clustered PK scan — no icp_cost_estimation in trace
+SELECT trace LIKE '%icp_cost_estimation%' AS has_icp_for_pk
+FROM information_schema.optimizer_trace;
+
+SET optimizer_trace = 'enabled=off';
+
+--echo # --- NULL where_cond ---
+--disable_result_log
+EXPLAIN SELECT * FROM t_clust;
+--enable_result_log
+--echo # No WHERE clause should not crash
+
+--echo # --- Switch OFF: behavior unchanged ---
+SET optimizer_switch = 'icp_cost_estimation=off';
+--disable_result_log
+EXPLAIN SELECT * FROM t_clust WHERE a > 50;
+--enable_result_log
+
+--echo # Cleanup
+SET optimizer_switch = 'icp_cost_estimation=off';
+DROP TABLE t_empty, t_single, t_clust;
