@@ -500,6 +500,20 @@ struct System_variables {
     @sa Sys_explain_format
    */
   Explain_format_type explain_format;
+
+  /**
+    Session-level Prepared Statement plan cache enablement.
+    @sa Sys_session_plan_cache
+  */
+  bool session_plan_cache;
+
+  /**
+    Allowed percentage of drift in table row counts before invalidating a
+    cached plan. 0 means any drift invalidates; 100 means row-count drift
+    is ignored (other invalidation signals still apply).
+    @sa Sys_plan_cache_invalidation_pct
+  */
+  uint plan_cache_invalidation_pct;
 };
 
 /**
@@ -565,6 +579,13 @@ struct System_status_var {
   ulonglong max_execution_time_exceeded;
   ulonglong max_execution_time_set;
   ulonglong max_execution_time_set_failed;
+
+  /* Session-level plan cache counters. */
+  ulonglong plan_cache_hits;
+  ulonglong plan_cache_misses;
+  ulonglong plan_cache_inserts;
+  ulonglong plan_cache_rejected;
+  ulonglong plan_cache_invalidations;
 
   /* Number of statements sent from the client. */
   ulonglong questions;

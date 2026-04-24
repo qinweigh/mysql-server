@@ -462,6 +462,7 @@ SET(SQL_SHARED_SOURCES
   opt_trace2server.cc
   pack_rows.cc
   parse_file.cc
+  plan_cache_clone.cc
   parse_tree_handler.cc
   parse_tree_helpers.cc
   parse_tree_hints.cc

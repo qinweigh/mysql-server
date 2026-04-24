@@ -882,6 +882,29 @@ class Query_expression {
   }
 
   /**
+    Plan cache hit-path helpers. These are used only by the session-level
+    prepared-statement plan cache (see sql/plan_cache_clone.h,
+    Prepared_statement::try_use_cached_plan()).
+
+    NOTE: All of them are narrowly tailored to the V1 whitelist
+    (simple single-table SELECT whose root AccessPath is TABLE_SCAN or
+    INDEX_SCAN). They intentionally bypass the general-purpose paths
+    (ClearForExecution / execute / accumulate_statement_cost) because the
+    hit path must not re-optimize or re-build a JOIN.
+  */
+  void set_root_access_path_for_plan_cache(AccessPath *path) {
+    m_root_access_path = path;
+  }
+  void reset_root_iterator_for_plan_cache() { m_root_iterator.reset(); }
+  void mark_as_optimized_for_plan_cache() {
+    assert(is_prepared() && !is_optimized());
+    set_optimized();
+    reset_executed();
+  }
+  bool build_root_iterator_from_cached_path(THD *thd);
+  bool execute_cached_simple_select(THD *thd);
+
+  /**
     Ensures that there are iterators created for the access paths created
     by optimize(), even if it was called with create_access_paths = false.
     If there are already iterators, it is a no-op. optimize() must have

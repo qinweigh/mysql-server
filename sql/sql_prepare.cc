@@ -137,12 +137,14 @@ When one supplies long data for a placeholder:
 #include "sql/field.h"
 #include "sql/handler.h"
 #include "sql/item.h"
-#include "sql/item_func.h"  // user_var_entry
-#include "sql/log.h"        // query_logger
+#include "sql/item_func.h"                 // user_var_entry
+#include "sql/join_optimizer/access_path.h"  // AccessPath
+#include "sql/log.h"                         // query_logger
 #include "sql/mdl.h"
 #include "sql/my_decimal.h"
 #include "sql/mysqld.h"     // opt_general_log
 #include "sql/opt_trace.h"  // Opt_trace_array
+#include "sql/plan_cache_clone.h"
 #include "sql/protocol.h"
 #include "sql/protocol_classic.h"
 #include "sql/psi_memory_key.h"
@@ -2293,6 +2295,51 @@ Prepared_statement::Prepared_statement(THD *thd_arg)
       m_mem_root(key_memory_prepared_statement_main_mem_root,
                  thd_arg->variables.query_alloc_block_size) {
   *m_last_error = '\0';
+  // m_plan_cache.mem_root is already initialized with key_memory_plan_cache
+  // by Ps_plan_cache_entry's default constructor.
+}
+
+/* -------------------------------------------------------------------------
+   Ps_plan_cache_entry
+   ------------------------------------------------------------------------- */
+
+Ps_plan_cache_entry::Ps_plan_cache_entry()
+    : mem_root(key_memory_plan_cache, /*block_size=*/1024) {}
+
+void Ps_plan_cache_entry::clear_cached_plan_silently() {
+  // Reclaim all storage allocated for the cached AccessPath tree.
+  mem_root.ClearForReuse();
+
+  valid = false;
+  cached_root_path = nullptr;
+
+  optimizer_switch = 0;
+  sql_mode = 0;
+  character_set_client = nullptr;
+  collation_connection = nullptr;
+  time_zone = nullptr;
+  max_seeks_for_key = 0;
+  eq_range_index_dive_limit = 0;
+  range_optimizer_max_mem_size = 0;
+  optimizer_prune_level = 0;
+  optimizer_search_depth = 0;
+  div_precision_increment = 0;
+  param_type_digest = 0;
+
+  table_ref = nullptr;
+  table_share_ptr = nullptr;
+  table_ref_version = 0;
+  table_records_at_cache = 0;
+
+  // Phase D: reset const-tables shapes. Storage lives on mem_root which
+  // was just cleared above.
+  const_table_count = 0;
+  const_table_shapes = nullptr;
+
+  cached_query_cost = 0.0;
+  hit_count = 0;
+  // NOTE: invalidations is intentionally NOT reset here; only a fresh
+  // insert in try_cache_plan() is allowed to reset it.
 }
 
 void Prepared_statement::close_cursor() {
@@ -2356,6 +2403,9 @@ void Prepared_statement::setup_stmt_logging(THD *thd) {
 Prepared_statement::~Prepared_statement() {
   DBUG_TRACE;
   DBUG_PRINT("enter", ("stmt: %p  cursor: %p", this, m_cursor));
+  // Drop any cached plan silently; bumping invalidations on destruction
+  // would be misleading.
+  m_plan_cache.clear_cached_plan_silently();
   if (m_used_as_cursor) {
     close_cursor();
   }
@@ -3212,6 +3262,12 @@ bool Prepared_statement::reprepare(THD *thd) {
   LEX_STRING saved_cur_db_name = {saved_cur_db_name_buf,
                                   sizeof(saved_cur_db_name_buf)};
 
+  // Session plan cache: a reprepare means the old plan can no longer be
+  // trusted. Invalidate BEFORE creating the intermediate `copy` so that
+  // swap_prepared_statement() below moves an already-empty plan-cache
+  // entry out of `this` (see Spec §6.3).
+  invalidate_cached_plan(thd);
+
   /*
     Create an intermediate Prepared_statement object and move the MEM_ROOT
     allocated data of the original Prepared_statement into it. Set up a guard
@@ -3330,6 +3386,10 @@ bool Prepared_statement::validate_metadata(THD *thd, Prepared_statement *copy) {
 void Prepared_statement::swap_prepared_statement(Prepared_statement *copy) {
   Query_arena tmp_arena;
 
+  // The intermediate `copy` is freshly constructed by reprepare() and must
+  // NEVER carry a cached plan; otherwise swapping below would leak it.
+  assert(!copy->m_plan_cache.valid);
+
   /* Swap memory roots. */
   std::swap(m_mem_root, copy->m_mem_root);
 
@@ -3364,6 +3424,11 @@ void Prepared_statement::swap_prepared_statement(Prepared_statement *copy) {
 
   // Need a new cursor, if requested
   std::swap(m_cursor, copy->m_cursor);
+
+  // Session plan cache entry must be swapped LAST so that the independent
+  // MEM_ROOT inside it does not get left on the wrong object if an earlier
+  // swap fails/returns (see Spec §6.3, "after all existing swap statements").
+  std::swap(m_plan_cache, copy->m_plan_cache);
 }
 
 /**
@@ -3699,8 +3764,372 @@ bool Prepared_statement::execute(THD *thd, String *expanded_query,
 void Prepared_statement::deallocate(THD *thd) {
   /* We account deallocate in the same manner as mysqld_stmt_close */
   thd->status_var.com_stmt_close++;
+  // DEALLOCATE drops the cached plan silently (it must not bump
+  // Plan_cache_invalidations, see Spec §7.3).
+  clear_cached_plan_silently();
   /* Statement map calls delete stmt on erase */
   thd->stmt_map.erase(this);
+}
+
+/* =======================================================================
+   Session-level Plan Cache implementation (see Spec §5.3 / §6.5 / §6.6 / §6.7)
+   ======================================================================= */
+
+namespace {
+
+// Digest = sequence of (data_type, unsigned_flag) across all parameters.
+// This is what we compare between PREPARE-time and EXECUTE-time to detect
+// that the caller changed a parameter's effective type, in which case the
+// optimized plan must not be reused.
+inline ulonglong compute_param_type_digest(Item_param **params, uint count) {
+  ulonglong h = 0xcbf29ce484222325ULL;
+  for (uint i = 0; i < count; ++i) {
+    Item_param *p = params[i];
+    const ulonglong token =
+        (static_cast<ulonglong>(p->data_type()) << 1) |
+        (p->unsigned_flag ? 1ULL : 0ULL);
+    h ^= token;
+    h *= 0x100000001b3ULL;
+  }
+  return h;
+}
+
+}  // namespace
+
+void Prepared_statement::invalidate_cached_plan(THD *thd) {
+  if (!m_plan_cache.valid) return;
+  thd->status_var.plan_cache_invalidations++;
+  m_plan_cache.invalidations++;
+  m_plan_cache.clear_cached_plan_silently();
+}
+
+/*
+  Decide whether the current prepared SELECT is something the V1 plan cache
+  can safely handle. See Spec §6.5.
+
+  On success, *table_out points to the single TABLE underlying the query.
+  On failure we return false WITHOUT bumping any counters; the caller is
+  responsible for counting rejections (so that rejections stay bound to the
+  miss-side attempt that triggered them).
+*/
+bool Prepared_statement::is_plan_cacheable_select(THD *thd,
+                                                  TABLE **table_out) const {
+  if (table_out != nullptr) *table_out = nullptr;
+
+  if (!thd->variables.session_plan_cache) return false;
+
+  // V1 only supports SELECT, and never EXPLAIN.
+  LEX *lex = m_lex;
+  if (lex == nullptr) return false;
+  if (lex->sql_command != SQLCOM_SELECT) return false;
+  if (lex->is_explain()) return false;
+  if (lex->sphead != nullptr) return false;       // stored-program call
+  if (lex->has_udf()) return false;
+  if (!lex->safe_to_cache_query) return false;
+  if (lex->using_hypergraph_optimizer()) return false;
+
+  // Only the primary engine's "tentative" phase is a safe moment to cache.
+  if (thd->secondary_engine_optimization() !=
+      Secondary_engine_optimization::PRIMARY_TENTATIVELY)
+    return false;
+
+  Query_expression *unit = lex->unit;
+  if (unit == nullptr || !unit->is_simple()) return false;
+
+  Query_block *qb = unit->first_query_block();
+  if (qb == nullptr) return false;
+  if (!qb->is_cacheable()) return false;
+  if (qb->next_query_block() != nullptr) return false;
+
+  if (qb->leaf_table_count != 1) return false;
+  if (qb->has_windows()) return false;
+  if (qb->is_grouped()) return false;
+  if (qb->is_distinct()) return false;
+  if (qb->is_ordered()) return false;
+  if (qb->select_limit != nullptr) return false;
+  if (qb->offset_limit != nullptr) return false;
+
+  // NOTE on opt_hints_qb:
+  //   MySQL 8.0 auto-allocates an empty Opt_hints_qb container during
+  //   PT_query_expression::contextualize() even for hint-less queries, so a
+  //   plain non-null check here would over-reject. Any actual hint that
+  //   shapes the plan survives PREPARE and produces the same cached path on
+  //   every EXECUTE of this statement (the hint text is frozen in the PS),
+  //   so we do not need to reject here for safety. /*+ SET_VAR(...) */
+  //   still runs its update_vars()/restore_vars() hook around dispatch
+  //   independently of the plan cache (see sql_parse.cc).
+
+  // SQL_CALC_FOUND_ROWS reads a FOUND_ROWS() value assembled during the
+  // miss-side optimize(); hit path would leave it stale.
+  if (qb->active_options() & OPTION_FOUND_ROWS) return false;
+
+  // Reject views / derived / table functions: they have no plain base TABLE*.
+  Table_ref *tr = qb->get_table_list();
+  if (tr == nullptr) return false;
+  if (tr->next_local != nullptr) return false;
+  if (tr->is_view() || tr->is_derived() || tr->is_table_function())
+    return false;
+  if (tr->table == nullptr) return false;
+
+  // Reject locked reads -- FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE.
+  // Anything at or above TL_READ_WITH_SHARED_LOCKS is either a share-mode
+  // read or a write lock; those have different semantics on the hit path.
+  {
+    const thr_lock_type lt = tr->lock_descriptor().type;
+    if (lt >= TL_READ_WITH_SHARED_LOCKS && lt != TL_READ_HIGH_PRIORITY &&
+        lt != TL_READ_NO_INSERT)
+      return false;
+  }
+
+  // Result sink must be an ordinary rowset-to-client sink. dynamic_cast
+  // (rather than typeid) is load-bearing: binary-protocol PS uses
+  // Query_fetch_protocol_binary : public Query_result_send.
+  Query_result *qr = unit->query_result();
+  if (qr == nullptr) return false;
+  if (dynamic_cast<Query_dumpvar *>(qr) != nullptr) return false;
+  if (dynamic_cast<Query_result_to_file *>(qr) != nullptr) return false;
+  if (dynamic_cast<Query_result_send *>(qr) == nullptr) return false;
+
+  // Session-level row-count caps -- V1 does not replay set_limit() / JOIN
+  // cost checks on hit path, so any finite cap is a reason to reject.
+  if (qb->m_use_select_limit &&
+      thd->variables.select_limit != HA_POS_ERROR)
+    return false;
+  if (!(thd->variables.option_bits & OPTION_BIG_SELECTS) &&
+      thd->variables.max_join_size != HA_POS_ERROR)
+    return false;
+
+  if (table_out != nullptr) *table_out = tr->table;
+  return true;
+}
+
+bool Prepared_statement::plan_cache_environment_matches(THD *thd) const {
+  if (!m_plan_cache.valid) return false;
+
+  const System_variables &sv = thd->variables;
+  if (m_plan_cache.optimizer_switch != sv.optimizer_switch) return false;
+  if (m_plan_cache.sql_mode != sv.sql_mode) return false;
+  if (m_plan_cache.character_set_client != sv.character_set_client)
+    return false;
+  if (m_plan_cache.collation_connection != sv.collation_connection)
+    return false;
+  if (m_plan_cache.time_zone != sv.time_zone) return false;
+  if (m_plan_cache.max_seeks_for_key != sv.max_seeks_for_key) return false;
+  if (m_plan_cache.eq_range_index_dive_limit != sv.eq_range_index_dive_limit)
+    return false;
+  if (m_plan_cache.range_optimizer_max_mem_size !=
+      sv.range_optimizer_max_mem_size)
+    return false;
+  if (m_plan_cache.optimizer_prune_level != sv.optimizer_prune_level)
+    return false;
+  if (m_plan_cache.optimizer_search_depth != sv.optimizer_search_depth)
+    return false;
+  if (m_plan_cache.div_precision_increment != sv.div_precincrement)
+    return false;
+
+  if (m_plan_cache.param_type_digest !=
+      compute_param_type_digest(m_param_array, m_param_count))
+    return false;
+
+  // Session-level caps are not fingerprinted above; reject them here.
+  if (sv.select_limit != HA_POS_ERROR) return false;
+  if (!(sv.option_bits & OPTION_BIG_SELECTS) &&
+      sv.max_join_size != HA_POS_ERROR)
+    return false;
+
+  if (thd->secondary_engine_optimization() !=
+      Secondary_engine_optimization::PRIMARY_TENTATIVELY)
+    return false;
+
+  return true;
+}
+
+bool Prepared_statement::plan_cache_table_stats_changed(THD *thd) const {
+  if (!m_plan_cache.valid) return true;
+  Table_ref *tr = m_plan_cache.table_ref;
+  if (tr == nullptr || tr->table == nullptr) return true;
+
+  TABLE *t = tr->table;
+  if (t->s != m_plan_cache.table_share_ptr) return true;
+  if (t->s->get_table_ref_version() != m_plan_cache.table_ref_version)
+    return true;
+
+  // hit path bypasses optimize(), so InnoDB's handler::info() is NOT
+  // automatically invoked and stats.records can be stale. Force a
+  // light-weight refresh before we trust it.
+  (void)t->file->info(HA_STATUS_VARIABLE | HA_STATUS_NO_LOCK);
+
+  const ha_rows cur = t->file->stats.records;
+  const ha_rows base = m_plan_cache.table_records_at_cache;
+  const uint pct = thd->variables.plan_cache_invalidation_pct;
+  if (pct == 0) return cur != base;
+  if (pct >= 100) return false;
+
+  const ha_rows delta = (cur >= base) ? cur - base : base - cur;
+  // delta/base > pct/100  <=>  delta*100 > base*pct
+  return delta * 100ULL > static_cast<ulonglong>(base) * pct;
+}
+
+bool Prepared_statement::try_cache_plan(THD *thd) {
+  // Called ONLY on the miss path, after a successful execute. Any error
+  // during execute must have been checked by the caller.
+  if (thd->is_error()) {
+    thd->status_var.plan_cache_rejected++;
+    return false;
+  }
+  if (m_plan_cache.valid) return false;       // nothing to do
+  if (!thd->variables.session_plan_cache) return false;
+
+  TABLE *t = nullptr;
+  if (!is_plan_cacheable_select(thd, &t)) {
+    thd->status_var.plan_cache_rejected++;
+    return false;
+  }
+  assert(t != nullptr);
+
+  Query_expression *unit = m_lex->unit;
+  AccessPath *src = unit->root_access_path();
+  if (src == nullptr) {
+    thd->status_var.plan_cache_rejected++;
+    return false;
+  }
+
+  // Phase B: if the plan is rooted at FILTER, we shallow-copy its condition
+  // pointer only when it is still identical to the Query_block's stmt-arena
+  // WHERE tree (optimizer did not rewrite). Fetch that canonical pointer
+  // here; clone_access_path_for_plan_cache uses it as a gate.
+  Query_block *qb_for_cond = unit->first_query_block();
+  const Item *canonical_where_cond =
+      (qb_for_cond != nullptr) ? qb_for_cond->where_cond() : nullptr;
+
+  AccessPath *cloned = clone_access_path_for_plan_cache(
+      src, &m_plan_cache.mem_root, canonical_where_cond);
+  if (cloned == nullptr) {
+    // Not on the whitelist (REF / HASH_JOIN / …), FILTER condition rewritten
+    // by the optimizer, unsupported Item shape, or OOM.
+    thd->status_var.plan_cache_rejected++;
+    return false;
+  }
+
+  // Phase D: when the cached plan is rooted at FAKE_SINGLE_ROW, the PK
+  // lookup that populated TABLE::record[0] happened inside JOIN::optimize
+  // (via read_const on const JOIN_TABs), which is bypassed on hit. We
+  // must snapshot every const JOIN_TAB's Index_lookup shape now and
+  // replay read_const() on every hit. If the shape is outside the Phase
+  // D whitelist (only Item_param values, no guarded conditions, etc.),
+  // reject. See plan_cache_clone.h for the contract.
+  if (src->type == AccessPath::FAKE_SINGLE_ROW) {
+    JOIN *join = qb_for_cond != nullptr ? qb_for_cond->join : nullptr;
+    if (capture_const_table_shapes_for_plan_cache(join, &m_plan_cache)) {
+      m_plan_cache.clear_cached_plan_silently();
+      thd->status_var.plan_cache_rejected++;
+      return false;
+    }
+  }
+
+  // --- fingerprint -----------------------------------------------------
+  const System_variables &sv = thd->variables;
+  m_plan_cache.optimizer_switch = sv.optimizer_switch;
+  m_plan_cache.sql_mode = sv.sql_mode;
+  m_plan_cache.character_set_client = sv.character_set_client;
+  m_plan_cache.collation_connection = sv.collation_connection;
+  m_plan_cache.time_zone = sv.time_zone;
+  m_plan_cache.max_seeks_for_key = sv.max_seeks_for_key;
+  m_plan_cache.eq_range_index_dive_limit = sv.eq_range_index_dive_limit;
+  m_plan_cache.range_optimizer_max_mem_size = sv.range_optimizer_max_mem_size;
+  m_plan_cache.optimizer_prune_level = sv.optimizer_prune_level;
+  m_plan_cache.optimizer_search_depth = sv.optimizer_search_depth;
+  m_plan_cache.div_precision_increment = sv.div_precincrement;
+  m_plan_cache.param_type_digest =
+      compute_param_type_digest(m_param_array, m_param_count);
+
+  // --- table snapshot --------------------------------------------------
+  Query_block *qb = unit->first_query_block();
+  Table_ref *tr = qb->get_table_list();
+  m_plan_cache.table_ref = tr;
+  m_plan_cache.table_share_ptr = t->s;
+  m_plan_cache.table_ref_version = t->s->get_table_ref_version();
+  m_plan_cache.table_records_at_cache = t->file->stats.records;
+
+  // --- cost / bookkeeping ---------------------------------------------
+  m_plan_cache.cached_query_cost = thd->m_current_query_cost;
+  m_plan_cache.hit_count = 0;
+  m_plan_cache.invalidations = 0;
+  m_plan_cache.cached_root_path = cloned;
+  m_plan_cache.valid = true;
+
+  thd->status_var.plan_cache_inserts++;
+  return true;
+}
+
+bool Prepared_statement::try_use_cached_plan(THD *thd) {
+  if (!thd->variables.session_plan_cache) return false;
+  if (!m_plan_cache.valid) return false;
+  if (m_plan_cache.cached_root_path == nullptr) return false;
+
+  if (!plan_cache_environment_matches(thd)) {
+    invalidate_cached_plan(thd);
+    return false;
+  }
+  if (plan_cache_table_stats_changed(thd)) {
+    invalidate_cached_plan(thd);
+    return false;
+  }
+
+  Query_expression *unit = m_lex->unit;
+  if (unit == nullptr) {
+    invalidate_cached_plan(thd);
+    return false;
+  }
+  Query_block *qb = unit->first_query_block();
+  if (qb == nullptr) {
+    invalidate_cached_plan(thd);
+    return false;
+  }
+  Table_ref *tr = qb->get_table_list();
+  if (tr == nullptr || tr->table == nullptr) {
+    invalidate_cached_plan(thd);
+    return false;
+  }
+
+  // Retarget the cached path's TABLE* at the freshly-opened table for this
+  // EXECUTE call.
+  if (rebind_access_path_for_plan_cache(thd, m_plan_cache.cached_root_path,
+                                        tr->table)) {
+    invalidate_cached_plan(thd);
+    return false;
+  }
+
+  // Phase D: for FAKE_SINGLE_ROW-rooted plans, re-fetch every const
+  // table's row into the fresh TABLE::record[0] by replaying read_const()
+  // with the current Item_param values. FakeSingleRowIterator then emits
+  // the already-populated row(s) without reading from the handler.
+  if (m_plan_cache.const_table_count > 0) {
+    if (replay_const_tables_for_plan_cache(thd, &m_plan_cache)) {
+      invalidate_cached_plan(thd);
+      return false;
+    }
+  }
+
+  unit->set_root_access_path_for_plan_cache(m_plan_cache.cached_root_path);
+  unit->reset_root_iterator_for_plan_cache();
+
+  // Build the iterator BEFORE flipping the unit into the "optimized" state.
+  // If iterator construction fails (e.g. OOM) we want the miss path to be
+  // able to call unit->optimize() cleanly, which asserts !is_optimized().
+  if (unit->build_root_iterator_from_cached_path(thd)) {
+    unit->clear_root_access_path();
+    invalidate_cached_plan(thd);
+    return false;
+  }
+
+  // Commit unit state only after a working iterator exists.
+  unit->mark_as_optimized_for_plan_cache();
+
+  thd->m_current_query_cost = m_plan_cache.cached_query_cost;
+  m_plan_cache.hit_count++;
+  thd->status_var.plan_cache_hits++;
+  return true;
 }
 
 /***************************************************************************
