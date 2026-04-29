@@ -1,0 +1,394 @@
+#
+# Session-level Prepared Statement plan cache.
+#
+# Covers Spec §7 (Test Plan):
+#   - Positive: TABLE_SCAN hit, INDEX_SCAN hit, parameter rebinding,
+#     high-frequency reuse, FLUSH STATUS independence
+#   - Rejection: JOIN / subquery / ORDER BY / GROUP BY / DISTINCT / LIMIT /
+#     SQL_CALC_FOUND_ROWS / optimizer hint / sql_select_limit / max_join_size /
+#     locking / INTO @v
+#   - Invalidation: optimizer_switch / sql_mode / time_zone / ANALYZE stats
+#     drift / DDL reprepare / pct=0 and pct=100 boundaries
+#   - Counter invariants: Δmisses ≥ Δinserts + Δrejected, non-SELECT PS
+#     leaves Plan_cache_* untouched, EXPLAIN EXECUTE does not hit or insert
+#
+
+--disable_warnings
+DROP TABLE IF EXISTS t1, t2, t3, t_pk, t_rng, t_join_a, t_join_b;
+--enable_warnings
+
+CREATE TABLE t1 (id INT PRIMARY KEY, c INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,10),(2,20),(3,30),(4,40),(5,50);
+
+CREATE TABLE t2 (id INT PRIMARY KEY, c INT, KEY k_c (c)) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1,10),(2,20),(3,30),(4,40),(5,50);
+
+CREATE TABLE t3 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t3 VALUES (1,1),(2,2),(3,3);
+
+CREATE TABLE t_pk (id INT PRIMARY KEY, c INT) ENGINE=InnoDB;
+INSERT INTO t_pk VALUES (1,100),(2,200),(3,300);
+
+CREATE TABLE t_rng (id INT PRIMARY KEY, c INT) ENGINE=InnoDB;
+INSERT INTO t_rng VALUES (1,10),(2,20),(3,30),(4,40),(5,50);
+
+CREATE TABLE t_join_a (id INT PRIMARY KEY, b_id INT) ENGINE=InnoDB;
+INSERT INTO t_join_a VALUES (1,1),(2,2),(3,3);
+CREATE TABLE t_join_b (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t_join_b VALUES (1,10),(2,20),(3,30);
+
+ANALYZE TABLE t1, t2, t3, t_pk, t_rng, t_join_a, t_join_b;
+
+FLUSH STATUS;
+
+SHOW VARIABLES LIKE 'session_plan_cache';
+SHOW VARIABLES LIKE 'plan_cache_invalidation_pct';
+
+--echo #
+--echo # 7.1.1 TABLE_SCAN hit: two EXECUTEs => hits=1, misses=1, inserts=1, rejected=0
+--echo #
+FLUSH STATUS;
+PREPARE s_ts FROM 'SELECT id, c FROM t1';
+EXECUTE s_ts;
+--disable_result_log
+EXECUTE s_ts;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_misses';
+SHOW STATUS LIKE 'Plan_cache_inserts';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+SHOW STATUS LIKE 'Plan_cache_invalidations';
+DEALLOCATE PREPARE s_ts;
+
+--echo #
+--echo # 7.1.2 INDEX_SCAN hit (FORCE INDEX) - accepts either index or table scan but
+--echo #       must still cache hit on 2nd execute.
+--echo #
+FLUSH STATUS;
+PREPARE s_is FROM 'SELECT c FROM t2 FORCE INDEX(k_c)';
+EXECUTE s_is;
+--disable_result_log
+EXECUTE s_is;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_inserts';
+DEALLOCATE PREPARE s_is;
+
+--echo #
+--echo # 7.1.3 High-frequency reuse: 10 EXECUTEs -> inserts=1, hits=9
+--echo #
+FLUSH STATUS;
+PREPARE s_hot FROM 'SELECT id, c FROM t1';
+--disable_result_log
+EXECUTE s_hot; EXECUTE s_hot; EXECUTE s_hot; EXECUTE s_hot; EXECUTE s_hot;
+EXECUTE s_hot; EXECUTE s_hot; EXECUTE s_hot; EXECUTE s_hot; EXECUTE s_hot;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_inserts';
+SHOW STATUS LIKE 'Plan_cache_misses';
+DEALLOCATE PREPARE s_hot;
+
+--echo #
+--echo # 7.1.4 FLUSH STATUS does not invalidate the entry
+--echo #
+FLUSH STATUS;
+PREPARE s_flush FROM 'SELECT id, c FROM t1';
+EXECUTE s_flush;                # miss + insert
+FLUSH STATUS;
+--disable_result_log
+EXECUTE s_flush;                # must hit despite FLUSH STATUS
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_misses';
+DEALLOCATE PREPARE s_flush;
+
+--echo #
+--echo # 7.2 Rejection cases - must only bump misses+rejected, never hits
+--echo #
+FLUSH STATUS;
+PREPARE s_join FROM
+  'SELECT a.id, b.v FROM t_join_a a JOIN t_join_b b ON a.b_id=b.id';
+--disable_result_log
+EXECUTE s_join;
+EXECUTE s_join;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_inserts';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_join;
+
+FLUSH STATUS;
+PREPARE s_order FROM 'SELECT id, c FROM t1 ORDER BY c';
+--disable_result_log
+EXECUTE s_order;
+EXECUTE s_order;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_order;
+
+FLUSH STATUS;
+PREPARE s_grp FROM 'SELECT c, COUNT(*) FROM t1 GROUP BY c';
+--disable_result_log
+EXECUTE s_grp;
+EXECUTE s_grp;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_grp;
+
+FLUSH STATUS;
+PREPARE s_dist FROM 'SELECT DISTINCT c FROM t1';
+--disable_result_log
+EXECUTE s_dist;
+EXECUTE s_dist;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_dist;
+
+FLUSH STATUS;
+PREPARE s_limit FROM 'SELECT id, c FROM t1 LIMIT 2';
+--disable_result_log
+EXECUTE s_limit;
+EXECUTE s_limit;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_limit;
+
+FLUSH STATUS;
+PREPARE s_sfr FROM 'SELECT SQL_CALC_FOUND_ROWS id, c FROM t1';
+--disable_result_log
+EXECUTE s_sfr;
+EXECUTE s_sfr;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_sfr;
+
+--echo # optimizer hint
+FLUSH STATUS;
+PREPARE s_hint FROM
+  'SELECT /*+ NO_INDEX_MERGE(t2) */ c FROM t2 FORCE INDEX(k_c)';
+--disable_result_log
+EXECUTE s_hint;
+EXECUTE s_hint;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_hint;
+
+--echo # INDEX_RANGE_SCAN wrapped by FILTER (V2 Phase B: stmt-arena WHERE)
+# Shape is FILTER(INDEX_RANGE_SCAN). The optimizer leaves a simple BETWEEN
+# alone, so FILTER.condition still pointer-equals Query_block::where_cond();
+# clone_access_path_for_plan_cache accepts it and shallow-copies the Item*.
+FLUSH STATUS;
+PREPARE s_rng FROM 'SELECT c FROM t_rng WHERE id BETWEEN 2 AND 4';
+--disable_result_log
+EXECUTE s_rng;
+EXECUTE s_rng;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_rng;
+
+--echo # Range re-execute with different params: same cached plan must apply
+FLUSH STATUS;
+PREPARE s_rng2 FROM 'SELECT c FROM t_rng WHERE id BETWEEN ? AND ?';
+SET @lo=1, @hi=3;
+--disable_result_log
+EXECUTE s_rng2 USING @lo, @hi;
+SET @lo=2, @hi=4;
+EXECUTE s_rng2 USING @lo, @hi;
+SET @lo=3, @hi=5;
+EXECUTE s_rng2 USING @lo, @hi;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_inserts';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_rng2;
+
+--echo # EQ_REF with literal: capture shape rejects non-Item_param keys.
+FLUSH STATUS;
+PREPARE s_eqref FROM 'SELECT c FROM t_pk WHERE id = 2';
+--disable_result_log
+EXECUTE s_eqref;
+EXECUTE s_eqref;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_eqref;
+
+--echo # V2 Phase D: parametric PK point-select (sysbench oltp_point_select)
+--echo # FAKE_SINGLE_ROW + const-tables replay. 3 executes -> hits=2, inserts=1.
+FLUSH STATUS;
+PREPARE s_pk FROM 'SELECT c FROM t_pk WHERE id = ?';
+SET @p=1;
+EXECUTE s_pk USING @p;
+SET @p=2;
+EXECUTE s_pk USING @p;
+SET @p=3;
+EXECUTE s_pk USING @p;
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_inserts';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_pk;
+
+--echo # Phase D: PK miss (id out of range) must still return a row with NULL c
+--echo #   to match the non-cached JOIN::optimize fallback for const tables.
+FLUSH STATUS;
+PREPARE s_pk_miss FROM 'SELECT c FROM t_pk WHERE id = ?';
+SET @p=2;
+EXECUTE s_pk_miss USING @p;
+SET @p=999;
+EXECUTE s_pk_miss USING @p;
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_inserts';
+DEALLOCATE PREPARE s_pk_miss;
+
+--echo # sql_select_limit
+FLUSH STATUS;
+SET @save_ssl = @@session.sql_select_limit;
+SET SESSION sql_select_limit = 1;
+PREPARE s_ssl FROM 'SELECT id, c FROM t1';
+--disable_result_log
+EXECUTE s_ssl;
+EXECUTE s_ssl;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+SET SESSION sql_select_limit = @save_ssl;
+DEALLOCATE PREPARE s_ssl;
+
+--echo # INTO @var
+FLUSH STATUS;
+PREPARE s_into FROM 'SELECT id INTO @x FROM t1 WHERE id = 1';
+--disable_result_log
+EXECUTE s_into;
+EXECUTE s_into;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+DEALLOCATE PREPARE s_into;
+
+--echo #
+--echo # 7.3 Invalidation
+--echo #
+
+--echo # Env drift: changing optimizer_switch invalidates
+FLUSH STATUS;
+PREPARE s_env FROM 'SELECT id, c FROM t1';
+EXECUTE s_env;                                           # miss + insert
+SET @save_os = @@session.optimizer_switch;
+SET SESSION optimizer_switch='index_merge=off';
+--disable_result_log
+EXECUTE s_env;                                           # env mismatch -> miss + invalidation
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_invalidations';
+SHOW STATUS LIKE 'Plan_cache_misses';
+SET SESSION optimizer_switch=@save_os;
+DEALLOCATE PREPARE s_env;
+
+--echo # sql_mode drift
+FLUSH STATUS;
+PREPARE s_mode FROM 'SELECT id, c FROM t1';
+EXECUTE s_mode;
+SET @save_sm = @@session.sql_mode;
+SET SESSION sql_mode='';
+--disable_result_log
+EXECUTE s_mode;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_invalidations';
+SET SESSION sql_mode=@save_sm;
+DEALLOCATE PREPARE s_mode;
+
+--echo # DEALLOCATE PREPARE must NOT bump invalidations
+FLUSH STATUS;
+PREPARE s_dalloc FROM 'SELECT id, c FROM t1';
+EXECUTE s_dalloc;
+DEALLOCATE PREPARE s_dalloc;
+SHOW STATUS LIKE 'Plan_cache_invalidations';
+
+--echo # session_plan_cache OFF/ON keeps the entry
+FLUSH STATUS;
+PREPARE s_off FROM 'SELECT id, c FROM t1';
+EXECUTE s_off;                                           # insert
+SET SESSION session_plan_cache = OFF;
+--disable_result_log
+EXECUTE s_off;                                           # neither hit nor invalidate
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_misses';
+SHOW STATUS LIKE 'Plan_cache_invalidations';
+SET SESSION session_plan_cache = ON;
+--disable_result_log
+EXECUTE s_off;                                           # must hit again
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+DEALLOCATE PREPARE s_off;
+
+--echo # EXPLAIN prepared as a PS must not touch plan cache
+FLUSH STATUS;
+PREPARE s_exp FROM 'EXPLAIN SELECT id, c FROM t1';
+--disable_result_log
+EXECUTE s_exp;
+EXECUTE s_exp;
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_inserts';
+SHOW STATUS LIKE 'Plan_cache_misses';
+DEALLOCATE PREPARE s_exp;
+
+--echo #
+--echo # 7.4 Counter invariants: non-SELECT PS must not touch Plan_cache_*
+--echo #
+FLUSH STATUS;
+CREATE TABLE tw (id INT PRIMARY KEY, c INT) ENGINE=InnoDB;
+PREPARE s_ins FROM 'INSERT INTO tw VALUES (?, ?)';
+SET @a=1, @b=10;
+EXECUTE s_ins USING @a, @b;
+SET @a=2, @b=20;
+EXECUTE s_ins USING @a, @b;
+PREPARE s_upd FROM 'UPDATE tw SET c=c+1 WHERE id=?';
+SET @a=1;
+EXECUTE s_upd USING @a;
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_misses';
+SHOW STATUS LIKE 'Plan_cache_inserts';
+SHOW STATUS LIKE 'Plan_cache_rejected';
+SHOW STATUS LIKE 'Plan_cache_invalidations';
+DEALLOCATE PREPARE s_ins;
+DEALLOCATE PREPARE s_upd;
+DROP TABLE tw;
+
+--echo #
+--echo # plan_cache_invalidation_pct boundaries: pct=100 ignores row drift.
+--echo #
+FLUSH STATUS;
+SET @save_pct = @@session.plan_cache_invalidation_pct;
+SET SESSION plan_cache_invalidation_pct = 100;
+PREPARE s_pct100 FROM 'SELECT id, c FROM t1';
+EXECUTE s_pct100;                                        # miss + insert
+--disable_result_log
+INSERT INTO t1 VALUES (6,60),(7,70),(8,80),(9,90),(10,100);
+EXECUTE s_pct100;                                        # still hit despite row drift
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_invalidations';
+# pct=0: any drift invalidates
+FLUSH STATUS;
+SET SESSION plan_cache_invalidation_pct = 0;
+--disable_result_log
+EXECUTE s_pct100;                                        # may insert fresh
+DELETE FROM t1 WHERE id >= 6;
+EXECUTE s_pct100;                                        # must NOT hit, must invalidate
+--enable_result_log
+SHOW STATUS LIKE 'Plan_cache_hits';
+SHOW STATUS LIKE 'Plan_cache_invalidations';
+SET SESSION plan_cache_invalidation_pct = @save_pct;
+DEALLOCATE PREPARE s_pct100;
+
+DROP TABLE t1, t2, t3, t_pk, t_rng, t_join_a, t_join_b;

@@ -148,6 +148,7 @@ extern PSI_memory_key key_memory_persisted_variables_unordered_map;
 extern PSI_memory_key key_memory_persisted_variables_unordered_set;
 extern PSI_memory_key key_memory_prepared_statement_infrastructure;
 extern PSI_memory_key key_memory_prepared_statement_main_mem_root;
+extern PSI_memory_key key_memory_plan_cache;
 extern PSI_memory_key key_memory_partitions_prune_exec;
 extern PSI_memory_key key_memory_queue_item;
 extern PSI_memory_key key_memory_rm_db_mdl_reqs_root;

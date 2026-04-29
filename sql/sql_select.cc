@@ -113,6 +113,7 @@
 #include "sql/sql_optimizer.h"  // JOIN
 #include "sql/sql_parse.h"      // bind_fields
 #include "sql/sql_planner.h"    // calculate_condition_filter
+#include "sql/sql_prepare.h"    // Prepared_statement (plan cache)
 #include "sql/sql_resolver.h"
 #include "sql/sql_test.h"       // misc. debug printing utilities
 #include "sql/sql_timer.h"      // thd_timer_set
@@ -996,25 +997,54 @@ bool optimize_secondary_engine(THD *thd) {
 bool Sql_cmd_dml::execute_inner(THD *thd) {
   Query_expression *unit = lex->unit;
 
-  if (unit->optimize(thd, /*materialize_destination=*/nullptr,
-                     /*create_iterators=*/true, /*finalize_access_paths=*/true))
-    return true;
+  // --- Session Plan Cache integration (see Session Plan Cache Spec §6.8) ---
+  // plan_cache_enabled gates every plan-cache interaction, so non-SELECT
+  // and EXPLAIN EXECUTE never touch Plan_cache_* counters. The hit path
+  // entirely bypasses optimize() / accumulate_statement_cost() /
+  // optimize_secondary_engine(); see try_use_cached_plan() which installs
+  // the cached AccessPath and builds a fresh iterator on thd->mem_root.
+  Prepared_statement *stmt = owner();
+  const bool plan_cache_enabled =
+      stmt != nullptr && lex->sql_command == SQLCOM_SELECT &&
+      thd->variables.session_plan_cache && !lex->is_explain();
 
-  // Calculate the current statement cost.
-  accumulate_statement_cost(lex);
+  const bool plan_cache_hit =
+      plan_cache_enabled && stmt->try_use_cached_plan(thd);
 
-  // Perform secondary engine optimizations, if needed.
-  if (optimize_secondary_engine(thd)) return true;
+  if (!plan_cache_hit) {
+    if (plan_cache_enabled) ++thd->status_var.plan_cache_misses;
+
+    if (unit->optimize(thd, /*materialize_destination=*/nullptr,
+                       /*create_iterators=*/true,
+                       /*finalize_access_paths=*/true))
+      return true;
+
+    // Calculate the current statement cost.
+    accumulate_statement_cost(lex);
+
+    // Perform secondary engine optimizations, if needed.
+    if (optimize_secondary_engine(thd)) return true;
+  }
 
   // We know by now that execution will complete (successful or with error)
   lex->set_exec_completed();
+  bool error = false;
   if (lex->is_explain()) {
-    if (explain_query(thd, thd, unit)) return true; /* purecov: inspected */
+    error = explain_query(thd, thd, unit); /* purecov: inspected */
+  } else if (plan_cache_hit) {
+    error = unit->execute_cached_simple_select(thd);
   } else {
-    if (unit->execute(thd)) return true;
+    error = unit->execute(thd);
   }
 
-  return false;
+  // Only try to install a new cache entry on the miss-side success path.
+  // execute failures already bumped Plan_cache_misses above and must NOT
+  // pretend to have produced a cacheable plan.
+  if (!error && !plan_cache_hit && plan_cache_enabled) {
+    (void)stmt->try_cache_plan(thd);
+  }
+
+  return error;
 }
 
 bool Sql_cmd_dml::restore_cmd_properties(THD *thd) {

@@ -7716,6 +7716,22 @@ static Sys_var_bool Sys_persist_sensitive_variables_in_plaintext(
     CMD_LINE(OPT_ARG), DEFAULT(true), NO_MUTEX_GUARD, NOT_IN_BINLOG,
     ON_CHECK(nullptr), ON_UPDATE(nullptr), nullptr, sys_var::PARSE_EARLY);
 
+static Sys_var_bool Sys_session_plan_cache(
+    "session_plan_cache",
+    "When enabled, the server attempts to cache the optimized execution plan "
+    "of conservatively-eligible prepared SELECT statements inside the session "
+    "scope to skip optimization on subsequent EXECUTEs.",
+    SESSION_ONLY(session_plan_cache), CMD_LINE(OPT_ARG), DEFAULT(true));
+
+static Sys_var_uint Sys_plan_cache_invalidation_pct(
+    "plan_cache_invalidation_pct",
+    "Threshold (in percent) of table row-count drift that invalidates a "
+    "cached plan. 0 means any row-count change invalidates the cached plan; "
+    "100 disables row-count-based invalidation (other invalidation signals "
+    "still apply).",
+    SESSION_VAR(plan_cache_invalidation_pct), CMD_LINE(OPT_ARG),
+    VALID_RANGE(0, 100), DEFAULT(10), BLOCK_SIZE(1));
+
 static const char *explain_format_names[] = {
     "TRADITIONAL", "TRADITIONAL_STRICT", "TREE", "JSON", NullS};
 static Sys_var_enum Sys_explain_format(

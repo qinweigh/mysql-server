@@ -29,7 +29,9 @@
 #include <new>
 
 #include "lex_string.h"
+#include "m_ctype.h"
 #include "my_alloc.h"
+#include "my_base.h"  // ha_rows
 #include "my_command.h"
 
 #include "my_inttypes.h"
@@ -39,12 +41,17 @@
 #include "sql/sql_class.h"  // Query_arena
 #include "sql/sql_error.h"
 #include "sql/sql_list.h"
+#include "sql/system_variables.h"  // sql_mode_t
 
+struct AccessPath;
 class Item;
 class Item_param;
 class Prepared_statement;
 class Query_result_send;
 class String;
+struct TABLE;
+struct TABLE_SHARE;
+class Time_zone;
 struct LEX;
 struct PS_PARAM;
 class Table_ref;
@@ -340,6 +347,96 @@ class Ed_row final {
 class Server_side_cursor;
 
 /**
+  A single cached, deep-cloned execution plan for one Prepared_statement.
+
+  The entry has its own MEM_ROOT so that invalidation can actually
+  reclaim the old plan's memory (as opposed to just dropping the pointer
+  and relying on the statement arena's lifetime).
+
+  See docs/Session Plan Cache Spec §5.2 for the required field layout.
+*/
+struct Ps_plan_cache_entry {
+  /* --- validity and arena ------------------------------------------- */
+  bool valid{false};
+  MEM_ROOT mem_root;
+  AccessPath *cached_root_path{nullptr};
+
+  /* --- environment fingerprint -------------------------------------- */
+  ulonglong optimizer_switch{0};
+  sql_mode_t sql_mode{0};
+  const CHARSET_INFO *character_set_client{nullptr};
+  const CHARSET_INFO *collation_connection{nullptr};
+  Time_zone *time_zone{nullptr};
+  ulong max_seeks_for_key{0};
+  uint eq_range_index_dive_limit{0};
+  ulong range_optimizer_max_mem_size{0};
+  ulong optimizer_prune_level{0};
+  ulong optimizer_search_depth{0};
+  ulong div_precision_increment{0};
+  /**
+    Digest over the sequence of (Item_param::data_type(),
+    Item_param::unsigned_flag) as set at PREPARE time. Used to detect
+    changes in parameter types between EXECUTE calls.
+  */
+  ulonglong param_type_digest{0};
+
+  /* --- table snapshot ----------------------------------------------- */
+  Table_ref *table_ref{nullptr};
+  TABLE_SHARE *table_share_ptr{nullptr};
+  ulonglong table_ref_version{0};
+  ha_rows table_records_at_cache{0};
+
+  /* --- Phase D: const-tables replay shape --------------------------- */
+  /**
+    One entry per promoted const table in the cached plan. Only populated
+    when the cached root AccessPath is FAKE_SINGLE_ROW, i.e. JOIN::optimize
+    folded all primary tables to constants via PK/unique-equality lookups.
+    On every hit the rebind logic re-initializes an Index_lookup from each
+    shape (on thd->mem_root) and re-runs read_const() to repopulate the
+    fresh TABLE::record[0]. The raw shape lives on the entry's mem_root
+    and is reclaimed by clear_cached_plan_silently().
+  */
+  struct Const_table_shape {
+    Table_ref *table_ref;       // owning table in the cached LEX
+    int key_no;                 // index # into TABLE_SHARE::key_info
+    uint key_parts;             // #key parts used for this lookup
+    uint key_length;            // total packed-key length in bytes
+    key_part_map null_rejecting;
+    Item **items;               // key_parts pointers, shallow-copied
+    bool *cond_guards_src;      // points at original cond_guards (or null)
+  };
+  uint const_table_count{0};
+  Const_table_shape *const_table_shapes{nullptr};
+
+  /* --- cost / bookkeeping ------------------------------------------- */
+  double cached_query_cost{0.0};
+  ulonglong hit_count{0};
+  /**
+    Number of times THIS entry was invalidated. Not reset by
+    clear_cached_plan_silently(); only reset when a fresh plan is
+    inserted.
+  */
+  ulonglong invalidations{0};
+
+  Ps_plan_cache_entry();
+  // Rule of zero for the destructor: MEM_ROOT's own destructor will
+  // reclaim any plan-cache storage when this entry goes out of scope.
+  // Keeping it trivial lets the compiler generate move-ctor/assign
+  // so std::swap() on this entry works in swap_prepared_statement().
+
+  /**
+    Drop any cached plan on this entry but do not touch
+    status_var counters.
+
+    - Reclaims the plan MEM_ROOT (ClearForReuse()).
+    - Resets valid / pointer / fingerprint / table snapshot /
+      cost / hit_count.
+    - Does NOT reset invalidations; that only happens at insert time.
+  */
+  void clear_cached_plan_silently();
+};
+
+/**
   Prepared_statement: a statement that can contain placeholders.
 */
 
@@ -422,6 +519,14 @@ class Prepared_statement final {
   */
   MEM_ROOT m_mem_root;
 
+  /**
+    Session-scoped plan cache entry for this prepared statement.
+    Lives on its own MEM_ROOT (see Ps_plan_cache_entry) so that
+    invalidation can reclaim memory. Must NOT share storage with
+    m_arena.mem_root, otherwise invalidation can only drop pointers.
+  */
+  Ps_plan_cache_entry m_plan_cache;
+
   bool prepare_query(THD *thd);
 
  public:
@@ -447,6 +552,34 @@ class Prepared_statement final {
   bool set_parameters(THD *thd, String *expanded_query);
   void trace_parameter_types(THD *thd);
   void close_cursor();
+
+  /* ----------------------------------------------------------------- */
+  /* Session-level plan cache public API (§5.3 of the Spec).           */
+  /* ----------------------------------------------------------------- */
+  bool has_cached_plan() const { return m_plan_cache.valid; }
+  /**
+    Try to install the cached plan onto this statement's Query_expression
+    so that execution can skip optimization. Returns true on hit. On any
+    mismatch (env / stats / shape) the entry is invalidated and false is
+    returned.
+  */
+  bool try_use_cached_plan(THD *thd);
+  /**
+    After a successful miss-side execution, deep-clone the optimized
+    AccessPath into our private plan-cache arena. Returns true if a plan
+    was actually inserted. Rejections bump Plan_cache_rejected.
+  */
+  bool try_cache_plan(THD *thd);
+  /** Drop any cached plan and bump the invalidations counter. */
+  void invalidate_cached_plan(THD *thd);
+  /** Drop any cached plan without touching counters. */
+  void clear_cached_plan_silently() {
+    m_plan_cache.clear_cached_plan_silently();
+  }
+
+  bool is_plan_cacheable_select(THD *thd, TABLE **table_out) const;
+  bool plan_cache_environment_matches(THD *thd) const;
+  bool plan_cache_table_stats_changed(THD *thd) const;
 
  private:
   void cleanup_stmt(THD *thd);

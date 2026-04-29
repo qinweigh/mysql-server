@@ -1810,6 +1810,100 @@ bool Query_expression::ExecuteIteratorQuery(THD *thd) {
   return query_result->send_eof(thd);
 }
 
+bool Query_expression::build_root_iterator_from_cached_path(THD *thd) {
+  assert(m_root_access_path != nullptr);
+  // join == nullptr is fine; CreateIteratorFromAccessPath() will not
+  // back-fill examined_rows into a JOIN because there isn't one,
+  // so execute_cached_simple_select() below must track it locally.
+  m_root_iterator = CreateIteratorFromAccessPath(
+      thd, m_root_access_path, /*join=*/nullptr,
+      /*eligible_for_batch_mode=*/true);
+  if (m_root_iterator == nullptr) return true;
+  // CreateIteratorFromAccessPath stored a raw back-pointer to the new
+  // iterator into m_root_access_path->iterator, but the iterator lives
+  // on thd->mem_root while m_root_access_path lives on the plan-cache
+  // MEM_ROOT. The runtime arena is recycled at the end of this execute,
+  // which would leave the cached AccessPath with a dangling iterator
+  // pointer until the next hit overwrites it. Clear it now so the
+  // cached node is safe to inspect between executes.
+  m_root_access_path->iterator = nullptr;
+  return false;
+}
+
+bool Query_expression::execute_cached_simple_select(THD *thd) {
+  // Entry assertions guarding the V1 whitelist; see Session Plan Cache Spec
+  // §6.2. Anything broader than a simple single-table SELECT must go
+  // through the miss path.
+  assert(is_simple());
+  assert(m_root_access_path != nullptr);
+  assert(m_root_iterator != nullptr);
+  assert(first_query_block()->join == nullptr);
+  assert(select_limit_cnt == HA_POS_ERROR);
+
+  THD_STAGE_INFO(thd, stage_executing);
+  DEBUG_SYNC(thd, "before_join_exec");
+
+  Opt_trace_context *const trace = &thd->opt_trace;
+  Opt_trace_object trace_wrapper(trace);
+  Opt_trace_object trace_exec(trace, "join_execution");
+  trace_exec.add_select_number(first_query_block()->select_number);
+  Opt_trace_array trace_steps(trace, "steps");
+
+  mem_root_deque<Item *> *fields = &first_query_block()->fields;
+  Query_result *qr = this->query_result();
+  assert(qr != nullptr);
+
+  if (qr->start_execution(thd)) return true;
+
+  if (qr->send_result_set_metadata(
+          thd, *fields, Protocol::SEND_NUM_ROWS | Protocol::SEND_EOF))
+    return true;
+
+  set_executed();
+  thd->get_stmt_da()->reset_current_row_for_condition();
+
+  ha_rows send_records = 0;
+  ha_rows examined_rows = 0;
+
+  if (m_root_iterator->Init()) return true;
+
+  // Once Init() has put the handler into INDEX/RND state we must be sure to
+  // reset it before close_thread_tables() runs (ha_external_lock asserts
+  // inited == NONE on unlock). On the miss path JOIN::cleanup() does this,
+  // but hit path has no JOIN, and IndexScanIterator's destructor does not
+  // call ha_index_or_rnd_end(). Guard every return with an explicit reset.
+  TABLE *scan_table = first_query_block()->get_table_list()->table;
+  auto end_scan_guard = create_scope_guard([scan_table] {
+    if (scan_table != nullptr && scan_table->file != nullptr) {
+      scan_table->file->ha_index_or_rnd_end();
+    }
+  });
+
+  {
+    PFSBatchMode pfs_batch_mode(m_root_iterator.get());
+
+    for (;;) {
+      int rc = m_root_iterator->Read();
+      if (rc > 0 || thd->is_error()) return true;
+      if (rc < 0) break;
+      if (thd->killed) {
+        thd->send_kill_message();
+        return true;
+      }
+
+      ++send_records;
+      ++examined_rows;
+
+      if (qr->send_data(thd, *fields)) return true;
+      thd->get_stmt_da()->inc_current_row_for_condition();
+    }
+  }
+
+  thd->current_found_rows = send_records;
+  thd->inc_examined_row_count(examined_rows);
+  return qr->send_eof(thd);
+}
+
 /**
   Execute a query expression that may be a UNION and/or have an ordered result.
 
